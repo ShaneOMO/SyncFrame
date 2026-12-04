@@ -432,6 +432,12 @@ function LobbyPage() {
                 autoComplete="username"
                 value={authUsername}
                 onChange={(e) => setAuthUsername(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    if (authPassword) void submitLogin();
+                    else document.getElementById("auth-password")?.focus();
+                  }
+                }}
               />
             </div>
             <div className="space-y-2">
@@ -482,6 +488,9 @@ function LobbyPage() {
                 autoComplete="off"
                 value={createName}
                 onChange={(e) => setCreateName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !createBusy) void submitCreate();
+                }}
               />
             </div>
             <label className="flex cursor-pointer items-center gap-2 text-sm select-none">
@@ -500,6 +509,9 @@ function LobbyPage() {
                   autoComplete="off"
                   value={createInvite}
                   onChange={(e) => setCreateInvite(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !createBusy) void submitCreate();
+                  }}
                 />
               </div>
             )}
@@ -532,6 +544,9 @@ function LobbyPage() {
                 autoComplete="off"
                 value={joinCode}
                 onChange={(e) => setJoinCode(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") joinBtnRef.current?.click();
+                }}
               />
             </div>
             <div className="space-y-2">

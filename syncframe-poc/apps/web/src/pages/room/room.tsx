@@ -5,11 +5,11 @@
 
 import { useState } from "react";
 import { Crown, LogOut, Pencil, Play, Trash2, Users } from "lucide-react";
-import { AppHeader, LogoMark } from "@/components/app-header";
+import { AppHeader } from "@/components/app-header";
 import { ToastProvider } from "@/components/toaster";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -162,7 +162,6 @@ function RoomPage() {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
-  const [addMsg, setAddMsg] = useState({ text: "", ok: false });
 
   if (room.phase === "loading") {
     return <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">初始化…</div>;
@@ -171,26 +170,42 @@ function RoomPage() {
 
   const { ui, actions } = room;
   const isHost = room.role === "host";
+  const submitRename = (): void => {
+    const trimmed = renameName.trim();
+    if (!trimmed || renameBusy) return;
+    setRenameBusy(true);
+    void actions
+      .renameRoom(trimmed)
+      .then((ok) => ok && setRenameOpen(false))
+      .finally(() => setRenameBusy(false));
+  };
 
   return (
     <div className="min-h-screen pb-12">
       <AppHeader>
         {room.invite.available && (
-          <Button variant="ghost" size="sm" onClick={() => setInviteOpen((v) => !v)}>
+          <Button variant="ghost" size="sm" className="px-2 sm:px-3" onClick={() => setInviteOpen((v) => !v)}>
             <Users className="size-3.5" />
-            邀请
+            <span>邀请</span>
           </Button>
         )}
         {isHost && (
-          <Button variant="destructive" size="sm" onClick={() => setDeleteRoomOpen(true)}>
+          <Button
+            variant="destructive"
+            size="sm"
+            className="px-2 sm:px-3"
+            aria-label="删除房间"
+            title="删除房间"
+            onClick={() => setDeleteRoomOpen(true)}
+          >
             <Trash2 className="size-3.5" />
-            删除房间
+            <span className="hidden sm:inline">删除房间</span>
           </Button>
         )}
         <a href="/lobby.html">
-          <Button variant="ghost" size="sm">
+          <Button variant="ghost" size="sm" className="px-2 sm:px-3" aria-label="退出房间" title="退出房间">
             <LogOut className="size-3.5" />
-            退出房间
+            <span className="hidden sm:inline">退出房间</span>
           </Button>
         </a>
       </AppHeader>
@@ -249,22 +264,25 @@ function RoomPage() {
         </Badge>
         {/* 成员 chips */}
         <span className="ml-auto flex flex-wrap items-center gap-1">
-          {ui.members.map((m) => (
-            <Badge
-              key={m.id}
-              variant="outline"
-              className={
-                "gap-1 rounded-full text-xs " +
-                (m.id === room.clientId ? "cursor-pointer border-border-strong" : "")
-              }
-              title={m.id === room.clientId ? "账户设置（视频源管理）" : undefined}
-              onClick={m.id === room.clientId ? () => (location.href = "/settings.html") : undefined}
-            >
-              {m.role === "host" && <Crown className="size-3 text-amber-500" />}
-              {m.name}
-              {m.role !== "host" && <span className="text-muted-foreground">· {m.kind === "user" ? "成员" : "游客"}</span>}
-            </Badge>
-          ))}
+          {ui.members.map((m) => {
+            const canOpenSettings = m.id === room.clientId && room.session.kind === "user";
+            return (
+              <Badge
+                key={m.id}
+                variant="outline"
+                className={
+                  "gap-1 rounded-full text-xs " +
+                  (canOpenSettings ? "cursor-pointer border-primary/50" : "")
+                }
+                title={canOpenSettings ? "账户设置（视频源管理）" : undefined}
+                onClick={canOpenSettings ? () => (location.href = "/settings.html") : undefined}
+              >
+                {m.role === "host" && <Crown className="size-3 text-amber-500" />}
+                {m.name}
+                {m.role !== "host" && <span className="text-muted-foreground">· {m.kind === "user" ? "成员" : "游客"}</span>}
+              </Badge>
+            );
+          })}
         </span>
       </div>
 
@@ -374,7 +392,14 @@ function RoomPage() {
                 播放列表
                 <span className="text-xs font-normal text-muted-foreground">点条目开播（房主）</span>
                 {isHost && room.isPlayer && (
-                  <Button size="sm" className="ml-auto h-7" onClick={() => setAddOpen(true)}>
+                  <Button
+                    size="sm"
+                    className="ml-auto h-7"
+                    onClick={() => {
+                      actions.setAddStatus("", false);
+                      setAddOpen(true);
+                    }}
+                  >
                     ＋ 添加影片
                   </Button>
                 )}
@@ -428,23 +453,14 @@ function RoomPage() {
                 value={renameName}
                 onChange={(e) => setRenameName(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !renameBusy) {
-                    setRenameBusy(true);
-                    void actions.renameRoom(renameName).finally(() => setRenameBusy(false));
-                  }
+                  if (e.key === "Enter") submitRename();
                 }}
               />
             </div>
             <Button
               className="w-full"
               disabled={renameBusy || !renameName.trim()}
-              onClick={() => {
-                setRenameBusy(true);
-                void actions
-                  .renameRoom(renameName)
-                  .then((ok) => ok && setRenameOpen(false))
-                  .finally(() => setRenameBusy(false));
-              }}
+              onClick={submitRename}
             >
               保存
             </Button>
@@ -456,7 +472,7 @@ function RoomPage() {
       <AlertDialog open={deleteRoomOpen} onOpenChange={setDeleteRoomOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>删除房间「{room.roomId}」？</AlertDialogTitle>
+            <AlertDialogTitle>删除房间「{room.roomLabel}」？</AlertDialogTitle>
             <AlertDialogDescription>删除后无法恢复，房间内所有成员都会被请出。</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -483,10 +499,8 @@ function RoomPage() {
           userToken={room.userToken}
           providers={ui.providers}
           actions={actions}
-          msg={addMsg}
-          onStatus={(line, warn) => {
-            setAddMsg({ text: line, ok: !warn });
-          }}
+          msg={ui.addMsg}
+          onStatus={actions.setAddStatus}
         />
       )}
     </div>

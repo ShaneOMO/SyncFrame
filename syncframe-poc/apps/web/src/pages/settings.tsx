@@ -559,6 +559,9 @@ function SettingsPage() {
                         autoComplete="new-password"
                         value={pPassword}
                         onChange={(e) => setPPassword(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") void onAddProvider();
+                        }}
                       />
                     </div>
                   ) : (
@@ -597,9 +600,11 @@ function SettingsPage() {
                     </div>
                   )}
 
-                  <Button className="self-start" onClick={() => void onAddProvider()}>
-                    添加
-                  </Button>
+                  {kind === "openlist" && (
+                    <Button className="self-start" onClick={() => void onAddProvider()}>
+                      添加
+                    </Button>
+                  )}
                   <p className="text-xs leading-6 break-words text-muted-foreground">
                     「直链」「B 站视频」不用配置：进房后点「添加影片」，直接贴地址或 BV 号就行。
                   </p>
@@ -679,6 +684,9 @@ function SettingsPage() {
                     autoComplete="new-password"
                     value={newPassword}
                     onChange={(e) => setNewPassword(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void createUser();
+                    }}
                   />
                   <Button className="self-start" onClick={() => void createUser()}>
                     <UserPlus className="size-4" />

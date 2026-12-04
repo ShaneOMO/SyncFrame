@@ -44,6 +44,7 @@ interface UserRecord {
   hash: string;
   role: UserRole;
   providers: Map<string, ProviderConfig>;
+  createdAt: number;
 }
 
 export interface PublicProvider {
@@ -78,19 +79,28 @@ export class UserAccounts {
   private readonly tokens = new Map<string, { username: string; expiresAt: number }>();
   /** 持久化存储；null = 纯内存（测试/未配置 dataDir）。 */
   private readonly store: Store | null;
+  private readonly ownsStore: boolean;
 
-  constructor(dataDir: string | null = null) {
-    if (!dataDir) {
+  constructor(storage: string | Store | null = null) {
+    if (!storage) {
       this.store = null;
+      this.ownsStore = false;
       return;
     }
-    this.store = new Store(dataDir);
+    if (storage instanceof Store) {
+      this.store = storage;
+      this.ownsStore = false;
+    } else {
+      this.store = new Store(storage);
+      this.ownsStore = true;
+    }
     for (const u of this.store.loadUsers()) {
       this.users.set(u.username, {
         username: u.username,
         salt: u.salt,
         hash: u.hash,
         role: u.role as UserRecord["role"],
+        createdAt: u.createdAt ?? 0,
         providers: new Map(
           ((u.providers ?? []) as ProviderConfig[]).map((p) => {
             // 旧版本曾把 SESSDATA 落盘：加载时立即丢弃，确保服务端不再持有 B 站凭据。
@@ -105,20 +115,29 @@ export class UserAccounts {
     }
   }
 
-  /** 全量同步落盘；未配置 dataDir 时为无操作。 */
-  private save(): void {
+  /** 按需单条落盘；未配置 store 时为无操作。 */
+  private persistUser(u: UserRecord): void {
     if (!this.store) return;
     try {
-      for (const u of this.users.values()) {
-        this.store.upsertUser({ ...u, providers: [...u.providers.values()] });
-      }
-      // 删除操作后同步移除已不存在的账户。
-      const names = new Set(this.users.keys());
-      for (const s of this.store.loadUsers()) {
-        if (!names.has(s.username)) this.store.deleteUser(s.username);
-      }
+      this.store.upsertUser({
+        username: u.username,
+        salt: u.salt,
+        hash: u.hash,
+        role: u.role,
+        createdAt: u.createdAt,
+        providers: [...u.providers.values()],
+      });
     } catch (err) {
       console.warn(`[store] 账户落盘失败: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  private deletePersistedUser(username: string): void {
+    if (!this.store) return;
+    try {
+      this.store.deleteUser(username);
+    } catch (err) {
+      console.warn(`[store] 删除账户落盘失败: ${err instanceof Error ? err.message : err}`);
     }
   }
 
@@ -132,20 +151,22 @@ export class UserAccounts {
     const existing = this.users.get(name);
     if (existing) {
       existing.role = "admin";
-      this.save();
+      this.persistUser(existing);
       return true;
     }
     const invalid = validateCredentials(name, password);
     if (invalid) return false;
     const salt = randomBytes(16).toString("hex");
-    this.users.set(name, {
+    const rec: UserRecord = {
       username: name,
       salt,
       hash: hashPassword(password, salt),
       role: "admin",
       providers: new Map(),
-    });
-    this.save();
+      createdAt: Date.now(),
+    };
+    this.users.set(name, rec);
+    this.persistUser(rec);
     return true;
   }
 
@@ -183,9 +204,9 @@ export class UserAccounts {
     return this.users.get(username)?.role === "admin";
   }
 
-  /** 关闭底层存储连接（测试清理临时目录前调用；常驻进程无需调用）。 */
+  /** 关闭底层存储连接（仅自有 Store 实例时关闭；测试清理临时目录前调用）。 */
   close(): void {
-    this.store?.close();
+    if (this.ownsStore) this.store?.close();
   }
 
   /** 管理员创建普通账户。 */
@@ -196,8 +217,16 @@ export class UserAccounts {
     if (invalid) return { ok: false, error: invalid };
     if (this.users.has(name)) return { ok: false, error: "用户名已存在" };
     const salt = randomBytes(16).toString("hex");
-    this.users.set(name, { username: name, salt, hash: hashPassword(password, salt), role: "user", providers: new Map() });
-    this.save();
+    const rec: UserRecord = {
+      username: name,
+      salt,
+      hash: hashPassword(password, salt),
+      role: "user",
+      providers: new Map(),
+      createdAt: Date.now(),
+    };
+    this.users.set(name, rec);
+    this.persistUser(rec);
     return { ok: true };
   }
 
@@ -215,7 +244,7 @@ export class UserAccounts {
     for (const [tok, rec] of this.tokens) {
       if (rec.username === name) this.tokens.delete(tok);
     }
-    this.save();
+    this.deletePersistedUser(name);
     return { ok: true };
   }
 
@@ -231,7 +260,7 @@ export class UserAccounts {
     for (const [tok, rec] of this.tokens) {
       if (rec.username === user.username) this.tokens.delete(tok);
     }
-    this.save();
+    this.persistUser(user);
     return { ok: true };
   }
 
@@ -242,7 +271,7 @@ export class UserAccounts {
       username: u.username,
       role: u.role,
       providerCount: u.providers.size,
-      createdAt: 0, // PoC 内存存储未记录创建时间
+      createdAt: u.createdAt,
     }));
   }
 
@@ -273,7 +302,7 @@ export class UserAccounts {
       }
     }
     user.providers = next;
-    this.save();
+    this.persistUser(user);
     return { ok: true };
   }
 

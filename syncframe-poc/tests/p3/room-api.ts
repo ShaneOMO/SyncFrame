@@ -7,6 +7,8 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -97,21 +99,81 @@ export function joinRoom(
   }, userToken) as unknown as Promise<{ status: number; data: RoomMember & { error?: string } }>;
 }
 
+/** 跨平台解析 Vite CLI 入口（适配 pnpm workspace 隔离布局）。 */
+export function resolveViteBin(): string {
+  const candidates = [
+    path.join(repoRoot, "apps/web/node_modules/vite/bin/vite.js"),
+    path.join(repoRoot, "node_modules/vite/bin/vite.js"),
+  ];
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) throw new Error(`未找到 vite 可执行脚本（尝试过: ${candidates.join(", ")}）`);
+  return found;
+}
+
+/** 跨平台查找本机 Chrome / Chromium / Edge，支持 CHROME_PATH 覆盖。 */
+export function findSystemBrowser(): string {
+  const envPath = process.env.CHROME_PATH?.trim();
+  if (envPath && existsSync(envPath)) return envPath;
+  const candidates = [
+    // Linux
+    "/usr/bin/google-chrome",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/usr/bin/microsoft-edge",
+    // macOS
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    // Windows
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+    "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
+  ];
+  const found = candidates.find((p) => existsSync(p));
+  if (!found) throw new Error("未找到系统 Chrome / Chromium / Edge（可设置 CHROME_PATH 环境变量）");
+  return found;
+}
+
+/** 容器/沙箱 Linux 环境下 Chromium 需要 --no-sandbox。 */
+export function browserLaunchArgs(): string[] {
+  return process.platform === "linux" ? ["--no-sandbox", "--disable-dev-shm-usage"] : [];
+}
+
 export interface SpawnedServer {
   proc: ChildProcess;
   stdout: string;
+  dataDir: string;
+  stop: () => Promise<void>;
 }
 
 /** 启动真实服务端子进程；ADMIN_USERNAME/ADMIN_PASSWORD 由调用方在 env 中给出。
  *  默认 DATA_DIR 指向每次运行新建的临时目录（测试间/运行间互不污染）。 */
 export async function startServer(port: number, env: Record<string, string> = {}): Promise<SpawnedServer> {
-  const dataDir = path.join(process.env.TEMP ?? "/tmp", `syncframe-test-${port}-${Date.now()}`);
+  const dataDir = env.DATA_DIR ?? path.join(tmpdir(), `syncframe-test-${port}-${Date.now()}`);
   const proc = spawn(process.execPath, ["--import", "tsx", "apps/server/src/index.ts"], {
     cwd: repoRoot,
     env: { ...process.env, SERVER_PORT: String(port), DATA_DIR: dataDir, ...env },
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const out: SpawnedServer = { proc, stdout: "" };
+  const stop = async (): Promise<void> => {
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(() => {
+          proc.kill("SIGKILL");
+          resolve();
+        }, 3000);
+        proc.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        proc.kill("SIGTERM");
+      });
+    }
+    if (!env.DATA_DIR) {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  };
+  const out: SpawnedServer = { proc, stdout: "", dataDir, stop };
   proc.stdout?.on("data", (d) => {
     out.stdout += String(d);
   });
@@ -126,6 +188,6 @@ export async function startServer(port: number, env: Record<string, string> = {}
     }
     await new Promise((r) => setTimeout(r, 200));
   }
-  proc.kill();
+  await stop();
   throw new Error(`服务端启动超时 (port=${port})`);
 }

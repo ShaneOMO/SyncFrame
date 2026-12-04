@@ -51,17 +51,7 @@ export class OpenListAdapterError extends Error {
 export function normalizeError(err: unknown): OpenListAdapterError {
   if (err instanceof OpenListAdapterError) return err;
   if (err instanceof Error) {
-    const msg = err.message ?? "unknown error";
-    // Node fetch 网络错误（fetch failed / TimeoutError 等）
-    if (
-      msg.includes("fetch failed") ||
-      msg.includes("timeout") ||
-      err.name === "TimeoutError" ||
-      err.name === "AbortError"
-    ) {
-      return new OpenListAdapterError({ kind: "network", message: msg });
-    }
-    return new OpenListAdapterError({ kind: "network", message: msg });
+    return new OpenListAdapterError({ kind: "network", message: err.message || "unknown error" });
   }
   return new OpenListAdapterError({
     kind: "network",

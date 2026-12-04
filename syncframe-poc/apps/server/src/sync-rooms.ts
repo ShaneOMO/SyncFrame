@@ -23,7 +23,6 @@ import type {
 } from "@syncframe/sync-protocol";
 
 const MAX_MEMBERS = 12; // 计划 §2.2：12 人为验证上限
-const MAX_NAME_LEN = 24;
 const SWEEP_EVERY_MS = 10_000;
 const DEAD_AFTER_MS = 55_000;
 /** 房主断开后房间保留状态等待重连的宽限期（计划 §4.7：MVP 暂停 + 30s）。 */
@@ -69,12 +68,11 @@ export class RoomManager {
     this.onRoomDisposed = opts.onRoomDisposed ?? (() => {});
   }
 
-  /** 单调权威时钟：只进不退（系统时钟回拨防护）。 */
+  /** 单调权威时钟：只进不退（系统时钟回拨/同毫秒多次调用防护）。 */
   stamp(): number {
     const t = this.now();
-    if (t <= this.lastStamp) return this.lastStamp + 1;
-    this.lastStamp = t;
-    return t;
+    this.lastStamp = t > this.lastStamp ? t : this.lastStamp + 1;
+    return this.lastStamp;
   }
   private lastStamp = 0;
 

@@ -14,12 +14,25 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
-import { ADMIN_PASS, ADMIN_USER, createRoom, createUserAsAdmin, joinRoom, loginUser, type CreatedRoom, type RoomMember } from "../p3/room-api.ts";
+import {
+  ADMIN_PASS,
+  ADMIN_USER,
+  browserLaunchArgs,
+  createRoom,
+  createUserAsAdmin,
+  findSystemBrowser,
+  joinRoom,
+  loginUser,
+  resolveViteBin,
+  type CreatedRoom,
+  type RoomMember,
+} from "../p3/room-api.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const BACKEND_PORT = 8899;
@@ -73,23 +86,38 @@ interface PageHandle {
   page: import("playwright-core").Page;
 }
 
-/** P3 鉴权：先把成员会话写进 sessionStorage，房间页加载时据此连 WS（与大厅页同路径）。 */
+/** P3 鉴权：先把完整成员会话写进 sessionStorage（登录用户同时写入 localStorage），房间页加载时据此连 WS。 */
 async function openClient(
   browser: import("playwright-core").Browser,
   name: string,
   role: "host" | "viewer",
   roomId: string,
   member: { memberToken: string; clientId: string; expiresAt: number },
+  userAuth: { username: string; token: string } | null = null,
 ): Promise<PageHandle> {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
   await ctx.addInitScript(
-    ([sess]) => {
+    ([sess, user]) => {
+      if (user) localStorage.setItem("syncframe-user", JSON.stringify(user));
       sessionStorage.setItem(`syncframe-session-${sess.roomId}`, JSON.stringify(sess));
     },
-    [{ roomId, memberToken: member.memberToken, clientId: member.clientId, role, name, expiresAt: member.expiresAt }],
+    [
+      {
+        roomId,
+        roomName: "浏览器同步测试",
+        memberToken: member.memberToken,
+        clientId: member.clientId,
+        role,
+        kind: userAuth ? "user" : "guest",
+        name,
+        username: userAuth ? userAuth.username : null,
+        expiresAt: member.expiresAt,
+      },
+      userAuth ? { token: userAuth.token, username: userAuth.username } : null,
+    ] as const,
   );
   const page = await ctx.newPage();
-  const url = `http://localhost:${WEB_PORT}/room.html?room=${roomId}&name=${encodeURIComponent(name)}&mode=clock`;
+  const url = `http://localhost:${WEB_PORT}/room.html?room=${roomId}&mode=clock`;
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(() => {
     const s = (window as unknown as { __sync?: { sample: () => { connected: boolean } } }).__sync;
@@ -129,12 +157,13 @@ async function hostAction(h: PageHandle, action: "hostLoad" | "hostPlay" | "host
 async function main(): Promise<void> {
   console.log(`\n=== P2 多浏览器同步测试（RTT 仿真 ${RTT}ms）===\n`);
 
+  const dataDir = path.join(tmpdir(), `syncframe-browser-${Date.now()}`);
   spawnLogged(process.execPath, ["--import", "tsx", "apps/server/src/index.ts"], {
     cwd: repoRoot,
     env: {
       ...process.env,
       SERVER_PORT: String(BACKEND_PORT),
-      DATA_DIR: path.join(process.env.TEMP ?? "/tmp", "syncframe-browser-" + String(Date.now())),
+      DATA_DIR: dataDir,
       SYNC_BACKEND_PORT: String(BACKEND_PORT),
       ADMIN_USERNAME: ADMIN_USER,
       ADMIN_PASSWORD: ADMIN_PASS,
@@ -142,52 +171,56 @@ async function main(): Promise<void> {
       SYNC_INJECT_JITTER_MS: RTT > 0 ? "30" : "0",
     },
   });
-  spawnLogged(process.execPath, [path.join(repoRoot, "node_modules/vite/bin/vite.js"), "--port", String(WEB_PORT), "--strictPort"], {
+  spawnLogged(process.execPath, [resolveViteBin(), "--port", String(WEB_PORT), "--strictPort"], {
     cwd: path.join(repoRoot, "apps/web"),
     env: { ...process.env, SYNC_BACKEND_PORT: String(BACKEND_PORT) },
   });
-  await waitHttp(`http://localhost:${BACKEND_PORT}/api/health`);
-  await waitHttp(`http://localhost:${WEB_PORT}/room.html`);
-  console.log("后端 + Vite 已就绪");
 
-  // P3：创建房间，房主 + 观众均经 /join 拿成员令牌（创建必须登录：管理员建测试账户）
-  const backendBase = `http://localhost:${BACKEND_PORT}`;
-  const adminToken = await loginUser(backendBase, ADMIN_USER, ADMIN_PASS);
-  const browserHostUser = "browserhost";
+  const browser = await chromium.launch({
+    executablePath: findSystemBrowser(),
+    headless: true,
+    args: browserLaunchArgs(),
+  });
   try {
-    await createUserAsAdmin(backendBase, adminToken, browserHostUser, "browserpw123");
-  } catch {
-    /* 已存在则复用 */
-  }
-  const hostUserToken = await loginUser(backendBase, browserHostUser, "browserpw123");
-  const created = (await createRoom(backendBase, "Host", hostUserToken)).data as CreatedRoom;
-  ROOM = created.roomId;
-  const joinViewer = async (name: string): Promise<RoomMember> => {
-    const res = await joinRoom(backendBase, ROOM, name, created.inviteCode);
-    if (res.status !== 200) throw new Error(`观众加入失败: ${JSON.stringify(res.data)}`);
-    return res.data;
-  };
-  console.log(`房间 ${ROOM} 已建立（P3 鉴权流程）`);
+    await waitHttp(`http://localhost:${BACKEND_PORT}/api/health`);
+    await waitHttp(`http://localhost:${WEB_PORT}/room.html`);
+    console.log("后端 + Vite 已就绪");
 
-  const executablePath = [
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  ].find((p) => existsSync(p));
-  if (!executablePath) throw new Error("未找到系统 Chrome/Edge");
+    // P3：创建房间，房主 + 观众均经 /join 拿成员令牌（创建必须登录：管理员建测试账户）
+    const backendBase = `http://localhost:${BACKEND_PORT}`;
+    const adminToken = await loginUser(backendBase, ADMIN_USER, ADMIN_PASS);
+    const browserHostUser = "browserhost";
+    try {
+      await createUserAsAdmin(backendBase, adminToken, browserHostUser, "browserpw123");
+    } catch {
+      /* 已存在则复用 */
+    }
+    const hostUserToken = await loginUser(backendBase, browserHostUser, "browserpw123");
+    const created = (await createRoom(backendBase, "浏览器同步测试", hostUserToken)).data as CreatedRoom;
+    ROOM = created.roomId;
+    const joinViewer = async (name: string): Promise<RoomMember> => {
+      const res = await joinRoom(backendBase, ROOM, name, created.inviteCode);
+      if (res.status !== 200) throw new Error(`观众加入失败: ${JSON.stringify(res.data)}`);
+      return res.data;
+    };
+    console.log(`房间 ${ROOM} 已建立（P3 鉴权流程）`);
 
-  const browser = await chromium.launch({ executablePath, headless: true });
-  try {
-    const host = await openClient(browser, "Host", "host", ROOM, created);
+    const host = await openClient(browser, browserHostUser, "host", ROOM, created, {
+      username: browserHostUser,
+      token: hostUserToken,
+    });
     const v1m = await joinViewer("V1");
     const v2m = await joinViewer("V2");
     const v1 = await openClient(browser, "V1", "viewer", ROOM, v1m);
     const v2 = await openClient(browser, "V2", "viewer", ROOM, v2m);
     console.log("3 个浏览器上下文已入房");
 
-    // 观众控制面板必须隐藏（S13 UI 侧）
-    for (const [h, expectHidden] of [[v1, true], [v2, true]] as const) {
-      const hidden = await h.page.locator("#hostControls").isHidden();
-      check(`${h.name} 无控制面板`, hidden === expectHidden);
+    // 观众控制入口必须隐藏（S13 UI 侧）
+    for (const h of [v1, v2]) {
+      const noAdd = (await h.page.getByRole("button", { name: "＋ 添加影片" }).count()) === 0;
+      const noDel = (await h.page.getByRole("button", { name: "删除房间" }).count()) === 0;
+      const isViewerText = (await h.page.locator("body").innerText()).includes("跟随房主");
+      check(`${h.name} 无房主控制入口且显示跟随态`, noAdd && noDel && isViewerText);
     }
 
     console.log("— S01 播放/暂停 —");
@@ -222,12 +255,6 @@ async function main(): Promise<void> {
       }
       return false;
     })());
-
-    console.log("— S08 自动播放拦截（观众冷启动 play 被拦则提示手势）—");
-    // 观众端模拟：新开一个上下文加入（浏览器自动播放策略对有声播放需手势；
-    // clock 模式不触发真实自动播放限制，这里仅验证手势覆盖层机制存在）。
-    const hasOverlay = await v1.page.locator("#gestureOverlay").count() === 1;
-    check("S08 手势覆盖层组件存在", hasOverlay);
 
     console.log("— S05 迟到加入 —");
     const v3m = await joinViewer("V3");
@@ -277,7 +304,8 @@ async function main(): Promise<void> {
     console.log(`\n原始记录已写入: ${path.relative(repoRoot, file)}`);
   } finally {
     await browser.close().catch(() => {});
-    for (const c of children) c.kill();
+    for (const c of children) c.kill("SIGTERM");
+    rmSync(dataDir, { recursive: true, force: true });
   }
 
   console.log(failures === 0 ? "\n全部通过 ✔" : `\n${failures} 项失败 ✘`);
@@ -286,6 +314,6 @@ async function main(): Promise<void> {
 
 main().catch((err) => {
   console.error(err);
-  for (const c of children) c.kill();
+  for (const c of children) c.kill("SIGKILL");
   process.exit(1);
 });

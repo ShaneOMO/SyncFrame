@@ -17,7 +17,8 @@
  *  - GET  /api/me                  (Bearer userToken)  当前用户（含 role）+ provider 列表（不含凭据）
  *  - PUT  /api/me/providers        (Bearer userToken)  全量替换自己的 provider 配置
  *  - GET  /api/bilibili/login/qrcode (Bearer userToken) 申请 B 站扫码登录二维码
- *  - GET  /api/bilibili/login/poll?qrcodeKey= (Bearer)   轮询扫码状态；确认后仅把 SESSDATA 交还浏览器保存 *  - GET  /api/admin/users         (Bearer admin)      账户列表（不含凭据）
+ *  - GET  /api/bilibili/login/poll?qrcodeKey= (Bearer)   轮询扫码状态；确认后仅把凭据交还浏览器保存
+ *  - GET  /api/admin/users         (Bearer admin)      账户列表（不含凭据）
  *  - POST /api/admin/users         (Bearer admin)      创建账户
  *  - DELETE /api/admin/users/:name (Bearer admin)      删除账户
  *  - POST /api/admin/users/:name/password (Bearer admin) 重置密码
@@ -41,11 +42,10 @@
  *      OpenList：解析存储直链后统一下发 /stream 票据（网盘后端不放行 CORS，浏览器无法跨域拉流）
  *  - GET  /api/rooms/:id/media/:mediaId/stream?ticket=  仅 OpenList 流反代（透传 Range/HEAD）
  *  - DELETE /api/rooms/:id/media/:mediaId  从播放列表移除（仅房主；删除视频时联动移除同目录自动注册的字幕）
-
  *
  *  - WS   /ws?room=<id>（子协议 sf.token.<memberToken>）  同步房间（凭成员令牌入场）
  *
- * 令牌缓存于内存；OpenList 凭据只存在于服务端；B 站 SESSDATA 不经服务端持久化。
+ * 令牌缓存于内存；OpenList 凭据只存在于服务端；B 站完整凭据不经服务端持久化。
  * 审计日志见 [audit] 行：只含 roomId/mediaId/clientId/动作，不含令牌、签名 URL 或文件路径。
  */
 
@@ -55,10 +55,11 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import { OpenListClient } from "@syncframe/openlist-adapter";
+import { OpenListAdapterError, OpenListClient } from "@syncframe/openlist-adapter";
 import { RoomManager } from "./sync-rooms.ts";
 import { RoomRegistry, tokenFingerprint } from "./room-auth.ts";
 import type { MediaEntry, MemberRecord } from "./room-auth.ts";
+import { Store } from "./store.ts";
 import { UserAccounts } from "./user-accounts.ts";
 import {
   BilibiliClient,
@@ -88,9 +89,10 @@ console.log(
 
 // P4：账户系统。管理员由环境变量初始化（注册接口已关闭）；
 // OpenList / Bilibili 凭据不再来自环境变量，全部由各账户在 provider 配置中自行保存。
-// 持久化：账户与房间落盘 DATA_DIR（默认 ./data，Docker 挂卷），重启保留。
+// 持久化：共享单一 SQLite Store（DATA_DIR/syncframe.db，默认 ./data），重启保留。
 const DATA_DIR = process.env.DATA_DIR ?? "./data";
-const accounts = new UserAccounts(DATA_DIR);
+const store = new Store(DATA_DIR);
+const accounts = new UserAccounts(store);
 if (process.env.ADMIN_USERNAME && process.env.ADMIN_PASSWORD) {
   if (accounts.initAdmin(process.env.ADMIN_USERNAME, process.env.ADMIN_PASSWORD)) {
     console.log(`管理员账户已就绪: ${process.env.ADMIN_USERNAME.trim()}`);
@@ -102,7 +104,10 @@ if (process.env.ADMIN_USERNAME && process.env.ADMIN_PASSWORD) {
 }
 
 // P3：房间注册表（鉴权 + 媒体受控映射 + 授权缓存）。审计日志不含令牌/URL/路径。
-const registry = new RoomRegistry({  dataDir: DATA_DIR, isAdmin: (username) => accounts.isAdmin(username), onAudit: (ev) => {
+const registry = new RoomRegistry({
+  store,
+  isAdmin: (username) => accounts.isAdmin(username),
+  onAudit: (ev) => {
     const fp = ev.clientId ? ` member=${ev.clientId}` : "";
     const mid = ev.mediaId ? ` media=${ev.mediaId}` : "";
     const detail = ev.detail ? ` ${ev.detail}` : "";
@@ -115,6 +120,13 @@ const userClients = new Map<string, { client: OpenListClient; baseUrl: string }>
 
 class BiliAuthRequired extends Error {}
 class BiliUserRequired extends Error {}
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 function requestBiliCredential(req: IncomingMessage): BiliCredential | null {
   const raw = req.headers["x-bili-credential"];
@@ -137,6 +149,26 @@ async function userOpenListClient(username: string, providerId: string): Promise
     userClients.set(key, cached);
   }
   return cached;
+}
+
+/** 调用 OpenList 客户端；若遇到 401 令牌过期则清除缓存并重登录重试一次。 */
+async function withUserOpenList<T>(
+  username: string,
+  providerId: string,
+  fn: (ol: { client: OpenListClient; baseUrl: string }) => Promise<T>,
+): Promise<T | null> {
+  const ol = await userOpenListClient(username, providerId);
+  if (!ol) return null;
+  try {
+    return await fn(ol);
+  } catch (err) {
+    const authExpired = err instanceof OpenListAdapterError && (err.apiCode === 401 || err.httpStatus === 401);
+    if (!authExpired) throw err;
+    userClients.delete(`${username}:${providerId}`);
+    const fresh = await userOpenListClient(username, providerId);
+    if (!fresh) return null;
+    return await fn(fresh);
+  }
 }
 
 // P2：同步房间。延迟注入用于仿真 WAN（单向延迟=RTT/2），见 tests/sync。
@@ -179,25 +211,37 @@ function readBody(req: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let data = "";
     let size = 0;
+    let rejected = false;
     req.on("data", (chunk) => {
+      if (rejected) return;
       size += chunk.length;
       if (size > 5 * 1024 * 1024) {
-        reject(new Error("body too large"));
+        rejected = true;
+        reject(new HttpError(413, "请求体过大"));
         req.destroy();
         return;
       }
       data += chunk;
     });
-    req.on("end", () => resolve(data));
-    req.on("error", reject);
+    req.on("end", () => {
+      if (!rejected) resolve(data);
+    });
+    req.on("error", (err) => {
+      if (!rejected) reject(err);
+    });
   });
 }
 
 function readJsonBody(body: string): Record<string, unknown> {
   if (!body) return {};
-  const parsed: unknown = JSON.parse(body);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    throw new HttpError(400, "请求体必须是合法的 JSON 对象");
+  }
   if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-    throw new Error("请求体必须是 JSON 对象");
+    throw new HttpError(400, "请求体必须是合法的 JSON 对象");
   }
   return parsed as Record<string, unknown>;
 }
@@ -614,9 +658,12 @@ async function handleDeleteRoom(req: IncomingMessage, res: ServerResponse, roomI
     sendJson(res, 403, { error: "只有房主或管理员可以删除房间" });
     return;
   }
-  // 先踢在线成员，再清注册表（成员令牌/邀请码/媒体映射随 syncframe.db 一并删除）。
+  // 先踢在线成员，再清注册表（成员令牌/邀请码/媒体映射随 syncframe.db 一并删除），并吊销该房间流票据。
   roomManager.destroyRoom(roomId);
   registry.disposeRoom(roomId);
+  for (const [ticketId, t] of streamTickets) {
+    if (t.roomId === roomId) streamTickets.delete(ticketId);
+  }
   sendJson(res, 200, { ok: true });
 }
 
@@ -638,12 +685,11 @@ async function handleBrowse(req: IncomingMessage, res: ServerResponse, url: URL,
   const dirPath = url.searchParams.get("path") ?? "/";
   const page = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
   try {
-    const ol = await userOpenListClient(owner, providerId);
-    if (!ol) {
+    const data = await withUserOpenList(owner, providerId, (ol) => ol.client.listDir(dirPath, { page, perPage: 100 }));
+    if (!data) {
       sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
       return;
     }
-    const data = await ol.client.listDir(dirPath, { page, perPage: 100 });
     const perPage = 100;
     sendJson(res, 200, {
       path: dirPath,
@@ -684,12 +730,11 @@ async function handleSearch(req: IncomingMessage, res: ServerResponse, url: URL,
     return;
   }
   try {
-    const ol = await userOpenListClient(owner, providerId);
-    if (!ol) {
+    const data = await withUserOpenList(owner, providerId, (ol) => ol.client.search(keywords, { parent, page, perPage: 50 }));
+    if (!data) {
       sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
       return;
     }
-    const data = await ol.client.search(keywords, { parent, page, perPage: 50 });
     const perPage = 50;
     sendJson(res, 200, {
       keywords,
@@ -722,13 +767,7 @@ async function handleRegisterMedia(
 ): Promise<void> {
   const member = requireMember(req, res, roomId, { hostOnly: true });
   if (!member) return;
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = readJsonBody(body);
-  } catch (err) {
-    sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-    return;
-  }
+  const parsed = readJsonBody(body);
   const provider = typeof parsed.provider === "string" ? parsed.provider.trim() : "";
   // 直链 provider：手动添加 {name, url}，注册即最终地址。
   if (provider === "direct") {
@@ -741,7 +780,7 @@ async function handleRegisterMedia(
     try {
       const result = registry.registerMedia(roomId, member, "", { name, size: 0 }, [], { provider: "直链", directUrl: url });
       if ("error" in result) {
-        sendJson(res, 403, { error: result.error });
+        sendJson(res, 400, { error: result.error });
         return;
       }
       sendJson(res, 200, { mediaId: result.mediaId, name, size: 0, related: result.related, provider: "直链" });
@@ -810,16 +849,18 @@ async function handleRegisterMedia(
   // OpenList provider：必须用房间创建者本人的账户（X-User-Token）。
   const owner = requireRoomOwner(req, res, roomId);
   if (!owner) return;
-  const ol = await userOpenListClient(owner, provider);
-  if (!ol) {
-    sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
-    return;
-  }
   const user = accounts.getUser(owner)!;
+  const providerCfg = user.providers.get(provider);
   try {
-    const detail = await resolveWithClient(ol.client, ol.baseUrl, filePath, "SyncFrame-PoC/0.1");
+    const detail = await withUserOpenList(owner, provider, (ol) =>
+      resolveWithClient(ol.client, ol.baseUrl, filePath, "SyncFrame-PoC/0.1"),
+    );
+    if (!detail || !providerCfg) {
+      sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
+      return;
+    }
     const result = registry.registerMedia(roomId, member, filePath, { name: detail.name, size: detail.size }, detail.related, {
-      provider: user.providers.get(provider)!.label,
+      provider: providerCfg.label,
       providerOwner: owner,
       providerId: provider,
     });
@@ -827,7 +868,7 @@ async function handleRegisterMedia(
       sendJson(res, 403, { error: result.error });
       return;
     }
-    sendJson(res, 200, { mediaId: result.mediaId, name: detail.name, size: detail.size, related: result.related, provider: user.providers.get(provider)!.label });
+    sendJson(res, 200, { mediaId: result.mediaId, name: detail.name, size: detail.size, related: result.related, provider: providerCfg.label });
   } catch (err) {
     sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
   }
@@ -853,6 +894,11 @@ async function handleDeleteMedia(req: IncomingMessage, res: ServerResponse, room
   if (!registry.removeMedia(roomId, mediaId, member.clientId)) {
     sendJson(res, 404, { error: "媒体不存在" });
     return;
+  }
+  for (const [ticketId, t] of streamTickets) {
+    if (t.roomId === roomId && !registry.resolveMediaPath(roomId, t.mediaId)) {
+      streamTickets.delete(ticketId);
+    }
   }
   sendJson(res, 200, { ok: true });
 }
@@ -921,7 +967,7 @@ async function handleGrant(
     prepared = registry.isBilibiliMedia(roomId, mediaId) && credential && member.kind === "user"
       ? await prepareBiliCredential(credential)
       : null;
-    const grant = await registry.grant(roomId, mediaId, member, (entry) => {
+    const grant = await registry.grant(roomId, mediaId, member, async (entry) => {
       if (entry.bilibili) {
         if (member.kind !== "user") throw new BiliUserRequired("B 站视频仅限 SyncFrame 登录用户观看");
         if (!prepared) throw new BiliAuthRequired("请先在本浏览器登录自己的 B 站账号");
@@ -929,20 +975,22 @@ async function handleGrant(
       }
       // OpenList provider：用注册者（房间创建者）的凭据解析（凭据不出服务端）。
       if (entry.providerOwner && entry.providerId) {
-        return userOpenListClient(entry.providerOwner, entry.providerId).then(async (ol) => {
-          if (!ol) throw new Error("provider 不可用");
-          const resolved = await resolveWithClient(ol.client, ol.baseUrl, entry.path, req.headers["user-agent"] ?? "SyncFrame-PoC/0.1");
-          // 跨域修复：网盘存储后端不对浏览器放行 CORS，movi-player 的 fetch/Range 拉流会被拦截。
-          // OpenList 走 /stream 票据反代（票据绑定已解析的上游地址，Range/HEAD 透传），
-          // 带 OpenList 源站 Referer（部分存储防盗链校验）与播放端 UA（部分存储按 UA 校验）。
-          const streamUrl = issueStreamUrl(roomId, mediaId, member, "video", resolved.url, {
-            kind: "openlist",
-            referer: `${ol.baseUrl}/`,
-            userAgent: req.headers["user-agent"] ?? "SyncFrame-PoC/0.1",
-            fileName: resolved.name,
-          });
-          return { ...resolved, url: streamUrl };
+        const ua = req.headers["user-agent"] ?? "SyncFrame-PoC/0.1";
+        const result = await withUserOpenList(entry.providerOwner, entry.providerId, async (ol) => {
+          const resolved = await resolveWithClient(ol.client, ol.baseUrl, entry.path, ua);
+          return { baseUrl: ol.baseUrl, resolved };
         });
+        if (!result) throw new Error("provider 不可用");
+        // 跨域修复：网盘存储后端不对浏览器放行 CORS，movi-player 的 fetch/Range 拉流会被拦截。
+        // OpenList 走 /stream 票据反代（票据绑定已解析的上游地址，Range/HEAD 透传），
+        // 带 OpenList 源站 Referer（部分存储防盗链校验）与播放端 UA（部分存储按 UA 校验）。
+        const streamUrl = issueStreamUrl(roomId, mediaId, member, "video", result.resolved.url, {
+          kind: "openlist",
+          referer: `${result.baseUrl}/`,
+          userAgent: ua,
+          fileName: result.resolved.name,
+        });
+        return { ...result.resolved, url: streamUrl };
       }
       throw new Error("媒体来源 provider 不可用");
     }, prepared ? credentialFingerprint(biliCredentialCookie(prepared.credential, true)) : "anonymous");
@@ -1024,6 +1072,7 @@ async function handleStream(
     !t || t.expiresAt <= Date.now() || t.roomId !== roomId || t.mediaId !== mediaId
     || (trackParam !== null && trackParam !== t.track)
     || !registry.hasMemberClient(roomId, t.memberClientId)
+    || !registry.resolveMediaPath(roomId, mediaId)
   ) {
     sendJson(res, 401, { error: "票据无效或已过期" });
     return;
@@ -1053,6 +1102,20 @@ async function handleStream(
       else activeStreams.set(ip, n);
     });
   }
+  const upstreamAc = new AbortController();
+  let clientAborted = false;
+  let timedOut = false;
+  const connectTimer = setTimeout(() => {
+    timedOut = true;
+    upstreamAc.abort(new Error("upstream timeout"));
+  }, 30_000);
+  const onClientClose = (): void => {
+    if (!res.writableFinished) {
+      clientAborted = true;
+      if (!upstreamAc.signal.aborted) upstreamAc.abort();
+    }
+  };
+  res.on("close", onClientClose);
   try {
     const range = req.headers.range;
     // 仅 OpenList 使用云端反代；B 站不会签发票据或进入此路径。
@@ -1065,18 +1128,25 @@ async function handleStream(
     const upstream = await fetch(t.upstreamUrl, {
       method: isHead ? "HEAD" : "GET",
       headers: upstreamHeaders,
+      signal: upstreamAc.signal,
     });
     if (isHead && !upstream.ok) {
+      await upstream.body?.cancel().catch(() => {});
       // 部分存储不支持 HEAD。用 bytes=0-0 探测总长度，供播放器确定文件大小。
-      const probe = await fetch(t.upstreamUrl, { headers: { ...upstreamHeaders, Range: "bytes=0-0" } });
+      const probe = await fetch(t.upstreamUrl, {
+        headers: { ...upstreamHeaders, Range: "bytes=0-0" },
+        signal: upstreamAc.signal,
+      });
       const total = probe.headers.get("content-range")?.match(/\/(\d+)\s*$/)?.[1];
       await probe.body?.cancel().catch(() => {});
       if (total) {
+        clearTimeout(connectTimer);
         res.writeHead(200, { "Content-Type": streamContentType(t, null), "Content-Length": total, "Accept-Ranges": "bytes" });
         res.end();
         return;
       }
     }
+    clearTimeout(connectTimer);
     res.writeHead(upstream.status, {
       // R5：上游是 application/octet-stream，播放器需要明确的容器类型。
       "Content-Type": streamContentType(t, upstream.headers.get("content-type")),
@@ -1103,9 +1173,11 @@ async function handleStream(
       if (stopped) return;
       stopped = true;
       void reader.cancel().catch(() => {});
+      if (!upstreamAc.signal.aborted) upstreamAc.abort();
     };
-    req.on("close", stop);
-    res.on("close", stop);
+    res.on("close", () => {
+      if (!res.writableFinished) stop();
+    });
     const pump = async (): Promise<void> => {
       try {
         for (;;) {
@@ -1124,8 +1196,15 @@ async function handleStream(
     };
     void pump();
   } catch (err) {
-    if (!res.headersSent) sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
-    else res.end();
+    clearTimeout(connectTimer);
+    if (clientAborted || res.destroyed || res.writableEnded) return;
+    if (!res.headersSent) {
+      sendJson(res, timedOut ? 504 : 502, {
+        error: timedOut ? "上游响应超时" : (err instanceof Error ? err.message : String(err)),
+      });
+    } else {
+      res.end();
+    }
   }
 }
 
@@ -1149,6 +1228,7 @@ rateBucketSweep.unref();
 const RATE_LIMITS: Record<string, { windowMs: number; max: number }> = {
   join: { windowMs: 60_000, max: 20 },
   grant: { windowMs: 60_000, max: 60 },
+  "bili-auth": { windowMs: 60_000, max: 60 },
   "ws-reject": { windowMs: 60_000, max: 30 },
   login: { windowMs: 60_000, max: 10 },
   stream: { windowMs: 60_000, max: 6000 },
@@ -1285,11 +1365,13 @@ async function tryServeStatic(res: ServerResponse, pathname: string): Promise<bo
     info = altInfo;
   }
   const ext = path.extname(filePath).toLowerCase();
+  const relOut = path.relative(distRoot, filePath).replace(/\\/g, "/");
+  const isHashedAsset = relOut.startsWith("assets/") && ext !== ".html";
   res.writeHead(200, {
     "Content-Type": MIME_TYPES[ext] ?? "application/octet-stream",
     "Content-Length": info.size,
-    // 带内容哈希的静态资源长缓存；HTML 不缓存（保证发版即生效）
-    "Cache-Control": ext === ".html" ? "no-cache" : "public, max-age=31536000, immutable",
+    // 仅 Vite 哈希产物目录 assets/ 长缓存；HTML 及根目录未哈希脚本不缓存
+    "Cache-Control": isHashedAsset ? "public, max-age=31536000, immutable" : "no-cache",
     ...SECURITY_HEADERS,
   });
   createReadStream(filePath).pipe(res);
@@ -1298,10 +1380,33 @@ async function tryServeStatic(res: ServerResponse, pathname: string): Promise<bo
 
 // ── HTTP 路由 ───────────────────────────────────────────────
 
+function decodeSegment(seg: string): string {
+  try {
+    return decodeURIComponent(seg);
+  } catch {
+    throw new HttpError(400, "非法路径编码");
+  }
+}
+
+const RE_ADMIN_USER = /^\/api\/admin\/users\/([^/]+)$/;
+const RE_ADMIN_USER_PW = /^\/api\/admin\/users\/([^/]+)\/password$/;
+const RE_ROOM_ID = /^\/api\/rooms\/([^/]+)$/;
+const RE_ROOM_SESSION = /^\/api\/rooms\/([^/]+)\/session$/;
+const RE_ROOM_JOIN = /^\/api\/rooms\/([^/]+)\/join$/;
+const RE_ROOM_ROTATE = /^\/api\/rooms\/([^/]+)\/invite\/rotate$/;
+const RE_ROOM_RENAME = /^\/api\/rooms\/([^/]+)\/rename$/;
+const RE_ROOM_MEDIA = /^\/api\/rooms\/([^/]+)\/media$/;
+const RE_ROOM_MEDIA_ITEM = /^\/api\/rooms\/([^/]+)\/media\/([^/]+)$/;
+const RE_ROOM_MEDIA_GRANT = /^\/api\/rooms\/([^/]+)\/media\/([^/]+)\/grant$/;
+const RE_ROOM_MEDIA_STREAM = /^\/api\/rooms\/([^/]+)\/media\/([^/]+)\/stream$/;
+
 const server = createServer(async (req, res) => {
   const url = new URL(req.url ?? "/", `http://localhost:${PORT}`);
+  const pathname = url.pathname;
+  const method = req.method ?? "GET";
+  let match: RegExpExecArray | null;
   try {
-    if (url.pathname === "/api/health") {
+    if (pathname === "/api/health" && method === "GET") {
       sendJson(res, 200, {
         ok: true,
         version: BUILD.version,
@@ -1313,9 +1418,9 @@ const server = createServer(async (req, res) => {
         injectLatencyMs: Number(process.env.SYNC_INJECT_LATENCY_MS ?? 0),
         injectJitterMs: Number(process.env.SYNC_INJECT_JITTER_MS ?? 0),
       });
-    } else if (url.pathname === "/api/rooms" && req.method === "POST") {
+    } else if (pathname === "/api/rooms" && method === "POST") {
       await handleCreateRoom(req, res, await readBody(req));
-    } else if (url.pathname === "/api/rooms" && req.method === "GET") {
+    } else if (pathname === "/api/rooms" && method === "GET") {
       // 大厅摘要：内部 GUID、房主昵称、人数、视频数、邀请码策略及当前用户权限。
       // 可选 Bearer userToken：登录后标记自己创建的房间，大厅据此展示「删除」按钮。
       const viewer = accounts.authenticate(bearerToken(req));
@@ -1326,79 +1431,92 @@ const server = createServer(async (req, res) => {
         memberCount: roomManager.peek(r.roomId)?.memberCount() ?? 0,
       }));
       sendJson(res, 200, { rooms });
-    } else if (url.pathname === "/api/auth/login" && req.method === "POST") {
+    } else if (pathname === "/api/auth/login" && method === "POST") {
       // M2：登录接口限流（10 次/分钟/IP），配合用户名级失败锁定防撞库。
       if (!rateLimit("login", clientIp(req))) {
         sendJson(res, 429, { error: "尝试过于频繁，请稍后再试" });
         return;
       }
       await handleLogin(req, res, await readBody(req));
-    } else if (url.pathname === "/api/bilibili/login/qrcode" && req.method === "GET") {
+    } else if (pathname === "/api/bilibili/login/qrcode" && method === "GET") {
+      if (!rateLimit("bili-auth", clientIp(req))) {
+        sendJson(res, 429, { error: "请求过于频繁，请稍后再试" });
+        return;
+      }
       await handleBiliQrCode(req, res);
-    } else if (url.pathname === "/api/bilibili/login/poll" && req.method === "GET") {
+    } else if (pathname === "/api/bilibili/login/poll" && method === "GET") {
+      if (!rateLimit("bili-auth", clientIp(req))) {
+        sendJson(res, 429, { error: "请求过于频繁，请稍后再试" });
+        return;
+      }
       await handleBiliQrPoll(req, res, url);
-    } else if (url.pathname === "/api/bilibili/session" && req.method === "POST") {
+    } else if (pathname === "/api/bilibili/session" && method === "POST") {
+      if (!rateLimit("bili-auth", clientIp(req))) {
+        sendJson(res, 429, { error: "请求过于频繁，请稍后再试" });
+        return;
+      }
       await handleBiliSession(req, res);
-    } else if (url.pathname === "/api/me" && req.method === "GET") {
+    } else if (pathname === "/api/me" && method === "GET") {
       handleMe(req, res);
-    } else if (url.pathname === "/api/me/providers" && req.method === "PUT") {
+    } else if (pathname === "/api/me/providers" && method === "PUT") {
       await handleSetProviders(req, res, await readBody(req));
-    } else if (url.pathname === "/api/admin/users" && req.method === "GET") {
+    } else if (pathname === "/api/admin/users" && method === "GET") {
       handleAdminListUsers(req, res);
-    } else if (url.pathname === "/api/admin/users" && req.method === "POST") {
+    } else if (pathname === "/api/admin/users" && method === "POST") {
       await handleAdminCreateUser(req, res, await readBody(req));
-    } else if (url.pathname.startsWith("/api/admin/users/") && req.method === "DELETE") {
-      await handleAdminDeleteUser(req, res, decodeURIComponent(url.pathname.split("/")[4]));
-    } else if (url.pathname.startsWith("/api/admin/users/") && req.method === "POST" && url.pathname.endsWith("/password")) {
-      await handleAdminResetPassword(req, res, decodeURIComponent(url.pathname.split("/")[4]), await readBody(req));
-    } else if (url.pathname === "/api/rooms/join" && req.method === "POST") {
+    } else if (method === "DELETE" && (match = RE_ADMIN_USER.exec(pathname))) {
+      await handleAdminDeleteUser(req, res, decodeSegment(match[1]));
+    } else if (method === "POST" && (match = RE_ADMIN_USER_PW.exec(pathname))) {
+      await handleAdminResetPassword(req, res, decodeSegment(match[1]), await readBody(req));
+    } else if (pathname === "/api/rooms/join" && method === "POST") {
       if (!rateLimit("join", clientIp(req))) {
         sendJson(res, 429, { error: "尝试过于频繁，请稍后再试" });
         return;
       }
       await handleJoinRoom(req, res, null, await readBody(req));
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "GET" && url.pathname.endsWith("/session")) {
-      handleRoomSession(req, res, url.pathname.split("/")[3]);
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "POST" && url.pathname.endsWith("/join")) {
+    } else if (method === "GET" && (match = RE_ROOM_SESSION.exec(pathname))) {
+      handleRoomSession(req, res, decodeSegment(match[1]));
+    } else if (method === "POST" && (match = RE_ROOM_JOIN.exec(pathname))) {
       if (!rateLimit("join", clientIp(req))) {
         sendJson(res, 429, { error: "尝试过于频繁，请稍后再试" });
         return;
       }
-      await handleJoinRoom(req, res, url.pathname.split("/")[3], await readBody(req));
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "DELETE" && url.pathname.split("/")[4] === "media") {
-      const parts = url.pathname.split("/"); // ["","api","rooms",:id,"media",:mediaId]
-      await handleDeleteMedia(req, res, parts[3], parts[5]);
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "DELETE") {
-      await handleDeleteRoom(req, res, url.pathname.split("/")[3]);
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "POST" && url.pathname.endsWith("/invite/rotate")) {
-      await handleRotateInvite(req, res, url.pathname.split("/")[3]);
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "POST" && url.pathname.endsWith("/rename")) {
-      await handleRenameRoom(req, res, url.pathname.split("/")[3], await readBody(req));
-    } else if (url.pathname === "/api/browse" && req.method === "GET") {
+      await handleJoinRoom(req, res, decodeSegment(match[1]), await readBody(req));
+    } else if (method === "DELETE" && (match = RE_ROOM_MEDIA_ITEM.exec(pathname))) {
+      await handleDeleteMedia(req, res, decodeSegment(match[1]), decodeSegment(match[2]));
+    } else if (method === "DELETE" && (match = RE_ROOM_ID.exec(pathname))) {
+      await handleDeleteRoom(req, res, decodeSegment(match[1]));
+    } else if (method === "POST" && (match = RE_ROOM_ROTATE.exec(pathname))) {
+      await handleRotateInvite(req, res, decodeSegment(match[1]));
+    } else if (method === "POST" && (match = RE_ROOM_RENAME.exec(pathname))) {
+      await handleRenameRoom(req, res, decodeSegment(match[1]), await readBody(req));
+    } else if (pathname === "/api/browse" && method === "GET") {
       await handleBrowse(req, res, url, url.searchParams.get("room"));
-    } else if (url.pathname === "/api/search" && req.method === "GET") {
+    } else if (pathname === "/api/search" && method === "GET") {
       await handleSearch(req, res, url, url.searchParams.get("room"));
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "POST" && url.pathname.endsWith("/media")) {
-      await handleRegisterMedia(req, res, url.pathname.split("/")[3], await readBody(req));
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "GET" && url.pathname.endsWith("/media")) {
-      await handleListMedia(req, res, url.pathname.split("/")[3]);
-    } else if (url.pathname.startsWith("/api/rooms/") && req.method === "GET" && url.pathname.endsWith("/grant")) {
+    } else if (method === "POST" && (match = RE_ROOM_MEDIA.exec(pathname))) {
+      await handleRegisterMedia(req, res, decodeSegment(match[1]), await readBody(req));
+    } else if (method === "GET" && (match = RE_ROOM_MEDIA.exec(pathname))) {
+      await handleListMedia(req, res, decodeSegment(match[1]));
+    } else if (method === "GET" && (match = RE_ROOM_MEDIA_GRANT.exec(pathname))) {
       if (!rateLimit("grant", clientIp(req))) {
         sendJson(res, 429, { error: "授权请求过于频繁，请稍后再试" });
         return;
       }
-      const parts = url.pathname.split("/"); // ["","api","rooms",:id,"media",:mediaId,"grant"]
-      await handleGrant(req, res, parts[3], parts[5]);
-    } else if (url.pathname.startsWith("/api/rooms/") && (req.method === "GET" || req.method === "HEAD") && url.pathname.endsWith("/stream")) {
-      const parts = url.pathname.split("/"); // ["","api","rooms",:id,"media",:mediaId,"stream"]
-      await handleStream(req, res, parts[3], parts[5], url);
-    } else if (req.method === "GET" && (await tryServeStatic(res, url.pathname))) {
+      await handleGrant(req, res, decodeSegment(match[1]), decodeSegment(match[2]));
+    } else if ((method === "GET" || method === "HEAD") && (match = RE_ROOM_MEDIA_STREAM.exec(pathname))) {
+      await handleStream(req, res, decodeSegment(match[1]), decodeSegment(match[2]), url);
+    } else if (method === "GET" && (await tryServeStatic(res, pathname))) {
       // 静态资源（单容器部署：WEB_DIST 指向 Vite 构建产物；本地开发走 Vite 不经过这里）
     } else {
       sendJson(res, 404, { error: "not found" });
     }
   } catch (err) {
-    sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    if (err instanceof HttpError) {
+      sendJson(res, err.status, { error: err.message });
+    } else {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
   }
 });
 
@@ -1444,6 +1562,34 @@ server.on("upgrade", (req, socket, head) => {
 // 房间生命周期：注册表房间不再因闲置自动消失——只有房主/管理员显式删除
 // （DELETE /api/rooms/:id）才会清除；全员离开后内存同步房间照常回收，下次加入自动重建。
 // 成员令牌 12h 过期、邀请码随 syncframe.db 持久化，重启/刷新均可凭原凭据恢复。
+
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[SyncFrame] 收到 ${signal}，正在关闭…`);
+  for (const client of wss.clients) {
+    try {
+      client.close(1001, "server shutting down");
+    } catch {
+      /* already closed */
+    }
+  }
+  wss.close(() => {
+    server.closeIdleConnections?.();
+    server.close(() => {
+      store.close();
+      process.exit(0);
+    });
+  });
+  const forceTimer = setTimeout(() => {
+    store.close();
+    process.exit(0);
+  }, 5000);
+  forceTimer.unref();
+}
+process.on("SIGINT", () => shutdown("SIGINT"));
+process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 server.listen(PORT, () => {
   console.log(`SyncFrame 已启动: http://localhost:${PORT}${WEB_DIST ? "（含前端静态资源，单端口）" : ""}`);

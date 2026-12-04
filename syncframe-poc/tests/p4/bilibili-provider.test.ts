@@ -11,8 +11,13 @@
  * 运行：node --import tsx --test tests/p4/bilibili-provider.test.ts
  */
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
+
+const ORIGINAL_FETCH = globalThis.fetch;
+after(() => {
+  globalThis.fetch = ORIGINAL_FETCH;
+});
 import {
   parseVideoId,
   BilibiliClient,
@@ -294,29 +299,35 @@ test("setProviders 仍拒绝未知 kind", () => {
 });
 
 test("加载旧版 users.json 时丢弃已落盘的 B 站 cookie", async () => {
-  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const path = await import("node:path");
   const dir = mkdtempSync(path.join(tmpdir(), "syncframe-cred-"));
-  writeFileSync(
-    path.join(dir, "users.json"),
-    JSON.stringify({
-      version: 1,
-      users: [
-        {
-          username: "old",
-          salt: "s",
-          hash: "h",
-          role: "user",
-          providers: [{ id: "p1", kind: "bilibili", label: "B站", cookie: "SESSDATA=legacy" }],
-        },
-      ],
-    }),
-  );
-  const accounts = new UserAccounts(dir);
-  assert.equal(accounts.listProviders("old").length, 1);
-  const raw = accounts.getUser("old")!.providers.get("p1") as unknown as Record<string, unknown>;
-  assert.ok(!("cookie" in raw), "旧版落盘的 B 站凭据必须在加载时丢弃");
+  let accounts: UserAccounts | null = null;
+  try {
+    writeFileSync(
+      path.join(dir, "users.json"),
+      JSON.stringify({
+        version: 1,
+        users: [
+          {
+            username: "old",
+            salt: "s",
+            hash: "h",
+            role: "user",
+            providers: [{ id: "p1", kind: "bilibili", label: "B站", cookie: "SESSDATA=legacy" }],
+          },
+        ],
+      }),
+    );
+    accounts = new UserAccounts(dir);
+    assert.equal(accounts.listProviders("old").length, 1);
+    const raw = accounts.getUser("old")!.providers.get("p1") as unknown as Record<string, unknown>;
+    assert.ok(!("cookie" in raw), "旧版落盘的 B 站凭据必须在加载时丢弃");
+  } finally {
+    accounts?.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 // ── Bilibili 扫码登录：Set-Cookie 提取 ───────────────────────
@@ -399,6 +410,7 @@ test("grant 对 bilibili 条目调用 resolve 回调（流地址由服务端生�
     return Promise.resolve({ url: "x", name: "n", size: 0 });
   });
   assert.equal(resolveCalls, 0);
+  assert.ok(cached);
   assert.equal(cached.cached, true);
 });
 

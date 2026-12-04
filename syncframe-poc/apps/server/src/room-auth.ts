@@ -125,8 +125,11 @@ interface ResolvedMedia {
   direct?: boolean;
 }
 
-interface GrantCacheEntry extends ResolvedMedia {
+interface GrantCacheEntry {
   at: number;
+  roomId: string;
+  mediaId: string;
+  resolved: ResolvedMedia;
 }
 
 export interface AuditEvent {
@@ -142,6 +145,8 @@ export interface RoomRegistryOptions {
   onAudit?: (ev: AuditEvent) => void;
   /** 管理员判定（用于房间列表的删除权限标记）。 */
   isAdmin?: (username: string) => boolean;
+  /** 共享 SQLite 存储实例（优先于 dataDir，由调用方统一管理生命周期）。 */
+  store?: Store | null;
   /** 持久化目录：房间（含成员令牌/邀请码/媒体映射）经 store.ts 落盘 <dataDir>/syncframe.db，
    *  重启恢复（首次启动自动从旧的 rooms.json 迁移）。 */
   dataDir?: string | null;
@@ -170,16 +175,23 @@ export class RoomRegistry {
   private readonly onAudit: (ev: AuditEvent) => void;
   private readonly isAdmin?: (username: string) => boolean;
   private readonly store: Store | null;
+  private readonly ownsStore: boolean;
 
   constructor(opts: RoomRegistryOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.onAudit = opts.onAudit ?? (() => {});
     this.isAdmin = opts.isAdmin;
-    if (!opts.dataDir) {
+    if (opts.store !== undefined) {
+      this.store = opts.store;
+      this.ownsStore = false;
+    } else if (opts.dataDir) {
+      this.store = new Store(opts.dataDir);
+      this.ownsStore = true;
+    } else {
       this.store = null;
-      return;
+      this.ownsStore = false;
     }
-    this.store = new Store(opts.dataDir);
+    if (!this.store) return;
     for (const r of this.store.loadRooms()) {
       this.rooms.set(r.roomId, {
         roomId: r.roomId,
@@ -208,40 +220,42 @@ export class RoomRegistry {
   }
 
   /**
-   * 全量同步落盘；未配置 dataDir 时为无操作。
+   * 按需单条同步落盘；未配置 store 时为无操作。
    * 注意：为支持重启后房主/成员用原令牌恢复，成员令牌会随房间一起持久化
    * （不含任何 B 站凭据）；该文件因此同样需要保持私有。
    */
-  private save(): void {
+  private persistRoom(r: RoomRecord): void {
     if (!this.store) return;
     try {
-      for (const r of this.rooms.values()) {
-        this.store.putRoom({
-          roomId: r.roomId,
-          roomName: r.roomName,
-          inviteCode: r.inviteCode,
-          createdAt: r.createdAt,
-          lastActiveAt: r.lastActiveAt,
-          hostClientId: r.hostClientId,
-          hostName: r.hostName,
-          hostUser: r.hostUser,
-          media: [...r.media.entries()],
-          members: [...r.members.entries()],
-        });
-      }
-      // 删除/回收后同步移除已不存在的房间。
-      const ids = new Set(this.rooms.keys());
-      for (const s of this.store.loadRooms()) {
-        if (!ids.has(s.roomId)) this.store.deleteRoom(s.roomId);
-      }
+      this.store.putRoom({
+        roomId: r.roomId,
+        roomName: r.roomName,
+        inviteCode: r.inviteCode,
+        createdAt: r.createdAt,
+        lastActiveAt: r.lastActiveAt,
+        hostClientId: r.hostClientId,
+        hostName: r.hostName,
+        hostUser: r.hostUser,
+        media: [...r.media.entries()],
+        members: [...r.members.entries()],
+      });
     } catch (err) {
       console.warn(`[store] 房间落盘失败: ${err instanceof Error ? err.message : err}`);
     }
   }
 
-  /** 关闭底层存储连接（测试清理临时目录前调用；常驻进程无需调用）。 */
+  private deletePersistedRoom(roomId: string): void {
+    if (!this.store) return;
+    try {
+      this.store.deleteRoom(roomId);
+    } catch (err) {
+      console.warn(`[store] 删除房间落盘失败: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  /** 关闭底层存储连接（仅自有 Store 实例时关闭；测试清理临时目录前调用）。 */
   close(): void {
-    this.store?.close();
+    if (this.ownsStore) this.store?.close();
   }
 
   audit(ev: AuditEvent): void {
@@ -305,7 +319,7 @@ export class RoomRegistry {
     };
     this.rooms.set(roomId, room);
     const member = this.issueMember(room, { username });
-    this.save();
+    this.persistRoom(room);
     this.audit({ roomId, action: "room:create", clientId: member.clientId });
     return { room, member };
   }
@@ -350,7 +364,7 @@ export class RoomRegistry {
       if (identity.inviteCode.trim().toUpperCase() !== room.inviteCode) return { ok: false, reason: "invite-invalid" };
     }
     const member = this.issueMember(room, identity);
-    this.save();
+    this.persistRoom(room);
     this.audit({ roomId: room.roomId, action: member.role === "host" ? "room:enter-owner" : "room:enter", clientId: member.clientId });
     return { ok: true, room, member };
   }
@@ -368,7 +382,7 @@ export class RoomRegistry {
     }
     room.inviteCode = this.unusedInviteCode();
     room.lastActiveAt = this.now();
-    this.save();
+    this.persistRoom(room);
     this.audit({ roomId, action: "room:rotate-invite", clientId: member.clientId });
     return { ok: true, inviteCode: room.inviteCode };
   }
@@ -388,7 +402,7 @@ export class RoomRegistry {
     if (!name) return { ok: false, reason: "bad-name" };
     room.roomName = name;
     room.lastActiveAt = this.now();
-    this.save();
+    this.persistRoom(room);
     this.audit({ roomId, action: "room:rename", clientId: member.clientId });
     return { ok: true };
   }
@@ -402,7 +416,7 @@ export class RoomRegistry {
     if (!member) return null;
     if (member.expiresAt <= this.now()) {
       room.members.delete(token);
-      this.save();
+      this.persistRoom(room);
       this.audit({ roomId, action: "auth:token-expired", clientId: member.clientId });
       return null;
     }
@@ -435,8 +449,13 @@ export class RoomRegistry {
       return { error: "只有房主可以添加视频" };
     }
     if (ext.directUrl !== undefined) {
-      const u = new URL(ext.directUrl);
-      if (u.protocol !== "http:" && u.protocol !== "https:" || u.username || u.password) {
+      let u: URL;
+      try {
+        u = new URL(ext.directUrl);
+      } catch {
+        return { error: "非法直链地址" };
+      }
+      if ((u.protocol !== "http:" && u.protocol !== "https:") || u.username || u.password) {
         return { error: "非法直链地址" };
       }
     } else if (ext.bilibili !== undefined) {
@@ -479,7 +498,8 @@ export class RoomRegistry {
     const registered: RelatedEntry[] = [];
     for (const r of related) {
       if (!SUBTITLE_EXTS.has(extOf(r.name))) continue;
-      const subPath = `${path.slice(0, path.length - meta.name.length)}${r.name}`;
+      const dirPrefix = path.slice(0, path.lastIndexOf("/") + 1);
+      const subPath = `${dirPrefix}${r.name}`;
       let subId: string;
       const existing = [...room.media.values()].find((e) => e.path === subPath);
       if (existing) {
@@ -500,7 +520,7 @@ export class RoomRegistry {
       }
       registered.push({ mediaId: subId, name: r.name, size: r.size });
     }
-    this.save();
+    this.persistRoom(room);
     return { mediaId, related: registered };
   }
 
@@ -547,24 +567,37 @@ export class RoomRegistry {
     }));
   }
 
-  /** 从播放列表移除媒体（仅房主调用方可用；字幕条目可单独删除，视频删除会连同字幕一起清理）。 */
+  /** 从播放列表移除媒体（仅房主调用方可用；字幕条目可单独删除，OpenList 视频删除会按规则联动清理外挂字幕）。 */
   removeMedia(roomId: string, mediaId: string, clientId: string): boolean {
     const room = this.rooms.get(roomId);
     if (!room) return false;
     const entry = room.media.get(mediaId);
     if (!entry) return false;
     room.media.delete(mediaId);
-    // 视频删除时联动删除同目录自动注册的外挂字幕。
-    if (!SUBTITLE_EXTS.has(extOf(entry.name)) && entry.path !== undefined) {
-      const dir = entry.path.slice(0, entry.path.length - entry.name.length);
-      for (const [subId, sub] of room.media) {
-        if (sub.path !== undefined && sub.path.startsWith(dir) && SUBTITLE_EXTS.has(extOf(sub.name))) {
+    this.clearGrantCacheForMedia(roomId, mediaId);
+    // 仅 OpenList 视频删除时联动清理同目录外挂字幕；直链/B 站条目 path 为空串，绝不能误删字幕。
+    if (!SUBTITLE_EXTS.has(extOf(entry.name)) && entry.path.startsWith("/")) {
+      const dir = entry.path.slice(0, entry.path.lastIndexOf("/") + 1);
+      const inSameDir = (p: string): boolean =>
+        p.startsWith("/") && p.startsWith(dir) && !p.slice(dir.length).includes("/");
+      const hasOtherVideoInDir = [...room.media.values()].some(
+        (other) => inSameDir(other.path) && !SUBTITLE_EXTS.has(extOf(other.name)),
+      );
+      const stem = entry.name.replace(/\.[^.]+$/, "").toLowerCase();
+      const matchesStem = (subName: string): boolean => {
+        const lower = subName.toLowerCase();
+        const ext = extOf(subName);
+        return lower === `${stem}${ext}` || lower.startsWith(`${stem}.`);
+      };
+      for (const [subId, sub] of [...room.media.entries()]) {
+        if (inSameDir(sub.path) && SUBTITLE_EXTS.has(extOf(sub.name)) && (!hasOtherVideoInDir || matchesStem(sub.name))) {
           room.media.delete(subId);
+          this.clearGrantCacheForMedia(roomId, subId);
           this.audit({ roomId, action: "media:remove", clientId, mediaId: subId });
         }
       }
     }
-    this.save();
+    this.persistRoom(room);
     this.audit({ roomId, action: "media:remove", clientId, mediaId });
     return true;
   }
@@ -606,17 +639,22 @@ export class RoomRegistry {
     if (!room) return null;
     const entry = room.media.get(mediaId);
     if (!entry) return null;
-    const cacheKey = `${member.clientId}:${mediaId}:${variant}`;
+    const now = this.now();
+    const cacheKey = `${roomId}:${member.clientId}:${mediaId}:${variant}`;
     const cached = this.grantCache.get(cacheKey);
-    if (cached && cached.at > this.now() - GRANT_CACHE_MS) {
-      const { at: _at, ...rest } = cached;
-      return { ...rest, expiresInSec: GRANT_TTL_SEC, cached: true };
+    if (cached && cached.at > now - GRANT_CACHE_MS) {
+      return { ...cached.resolved, expiresInSec: GRANT_TTL_SEC, cached: true };
     }
     // 直链 provider：地址即注册值，无需解析；私有 OpenList provider 的解析由调用方按 providerOwner 完成。
     const resolved: ResolvedMedia = entry.directUrl !== undefined
       ? { url: entry.directUrl, name: entry.name, size: entry.size }
       : await resolve(entry);
-    this.grantCache.set(cacheKey, { ...resolved, at: this.now() });
+    if (this.grantCache.size > 500) {
+      for (const [k, v] of this.grantCache) {
+        if (v.at <= now - GRANT_CACHE_MS) this.grantCache.delete(k);
+      }
+    }
+    this.grantCache.set(cacheKey, { at: this.now(), roomId, mediaId, resolved });
     room.lastActiveAt = this.now();
     // 审计不记录 URL/路径。
     this.audit({ roomId, action: "media:grant", clientId: member.clientId, mediaId });
@@ -625,17 +663,21 @@ export class RoomRegistry {
 
   private readonly grantCache = new Map<string, GrantCacheEntry>();
 
-  /** 房间回收（同步房间销毁时联动）。 */
+  private clearGrantCacheForMedia(roomId: string, mediaId: string): void {
+    for (const [k, v] of this.grantCache) {
+      if (v.roomId === roomId && v.mediaId === mediaId) this.grantCache.delete(k);
+    }
+  }
+
+  /** 房间回收（同步房间销毁/删除时联动）。 */
   disposeRoom(roomId: string): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
-    for (const key of [...this.grantCache.keys()]) {
-      // 缓存键不含 roomId，靠 room dispose 全量清理规模足够（PoC 单进程）。
-      void key;
+    for (const [k, v] of this.grantCache) {
+      if (v.roomId === roomId) this.grantCache.delete(k);
     }
-    this.grantCache.clear();
     this.rooms.delete(roomId);
-    this.save();
+    this.deletePersistedRoom(roomId);
     this.audit({ roomId, action: "room:dispose" });
   }
 }

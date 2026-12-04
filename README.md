@@ -182,32 +182,47 @@ syncframe.example.com {
 curl http://localhost:7300/api/health
 ```
 
+**版本排查**：`/api/health` 会返回 `version`、`commit` 与 `builtAt`，浏览器开发者工具控制台也可直接读取 `window.__SYNCFRAME_BUILD__` 核对当前前后端构建版本。
+
+## 环境变量
+
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `ADMIN_USERNAME` | 初始管理员用户名（必填，用于首次登录与管理用户） | 无 |
+| `ADMIN_PASSWORD` | 初始管理员密码（必填，设置后才可登录管理账户） | 无 |
+| `SERVER_PORT` | 后端 HTTP / WebSocket 监听端口 | `8787` |
+| `DATA_DIR` | SQLite 数据目录，保存 `syncframe.db` | `./data` |
+| `TRUST_PROXY` | 设为 `1` 时信任反向代理 `X-Forwarded-For` 用于限流与流并发统计 | 关闭（未开启） |
+| `WEB_DIST` | 可选，指向 Vite 构建目录 `apps/web/dist` 以单端口提供前端（Docker 镜像自动配置） | 空 |
+
 ## 开发检查
 
 以下命令均在 `syncframe-poc` 目录执行：
 
 ```bash
-pnpm run typecheck   # 类型检查
-pnpm run p2:sim      # 同步协议仿真
-pnpm run p3:security # 安全测试
-pnpm run p3:ui       # 大厅 UI 冒烟测试，需要本机 Chrome / Edge
-pnpm run p4:unit     # Provider 与持久化单元测试
-pnpm run p4:mobile   # 移动端布局检查，需要本机 Chrome / Edge
+pnpm run typecheck     # 全仓含前后端与测试类型检查
+pnpm run build         # 前端生产构建
+pnpm run test          # 类型检查 + 全部单元测试 + 安全测试 + 无头 E2E 冒烟
+pnpm run test:unit     # 同步协议、B 站 / OpenList 适配器与持久化单测
+pnpm run p2:sim        # 同步协议仿真；可配 SYNC_SIM_RTT=100 模拟 WAN
+pnpm run test:browser  # 浏览器综合检查（p3:ui + p4:mobile + p2:browser）
 ```
+
+`test:browser`（或单独运行 `pnpm run p3:ui`、`pnpm run p4:mobile`、`pnpm run p2:browser`）支持本机 Chrome / Chromium / Edge，也可用 `CHROME_PATH` 环境变量指定浏览器可执行文件路径。
 
 ## 仓库结构
 
 ```text
 SyncFrame/
 ├── syncframe-poc/
-│   ├── apps/web/                # Vite 前端：大厅、房间、账户设置
-│   ├── apps/server/             # Node 后端：REST、WebSocket、媒体解析
-│   ├── packages/sync-protocol/  # 同步协议与漂移纠偏
-│   ├── packages/openlist-adapter/
-│   └── tests/                   # 协议、安全、E2E、UI 与移动端测试
-├── deploy/server.Dockerfile     # 前端构建与后端运行的单容器镜像
-├── docker-compose.yml           # 单服务部署
-├── scripts/dev.bat              # Windows 本地启动脚本
-├── shot-lobby.png               # 大厅截图
-└── shot-room.png                # 房间截图
+│   ├── apps/web/                    # Vite + React 前端（大厅、房间、账户设置、public/ 静态脚本）
+│   ├── apps/server/                 # Node 后端：REST、WebSocket、媒体解析与 SQLite 持久化
+│   ├── packages/sync-protocol/      # 同步协议与漂移纠偏
+│   ├── packages/openlist-adapter/   # OpenList API 适配器
+│   └── tests/                       # 协议（sync/）、安全与 UI（p3/）、适配器与持久化（p4/）测试
+├── deploy/server.Dockerfile         # 前端构建与后端运行的单容器镜像
+├── docker-compose.yml               # 单服务部署
+├── scripts/dev.bat                  # Windows 本地启动脚本
+├── shot-lobby.png                   # 大厅截图
+└── shot-room.png                    # 房间截图
 ```

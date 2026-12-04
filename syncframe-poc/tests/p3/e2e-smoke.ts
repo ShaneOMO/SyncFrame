@@ -193,7 +193,7 @@ async function main(): Promise<void> {
     console.log(failures === 0 ? "\nP3 端到端冒烟通过 ✔" : `\nP3 端到端冒烟失败（${failures} 项）✘`);
     process.exitCode = failures === 0 ? 0 : 1;
   } finally {
-    server.proc.kill();
+    await server.stop();
     await stub.close();
   }
 }

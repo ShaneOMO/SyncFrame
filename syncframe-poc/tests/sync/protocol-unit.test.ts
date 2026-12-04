@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 
 import { ClockSync } from "../../packages/sync-protocol/src/clock.ts";
+import { SyncClient, type MediaAdapter } from "../../packages/sync-protocol/src/client.ts";
 import {
   computeTarget,
   isNewerState,
@@ -15,6 +16,7 @@ import {
 import { parseClientMessage } from "../../packages/sync-protocol/src/validate.ts";
 import { VirtualMediaClock } from "../../packages/sync-protocol/src/virtual-clock.ts";
 import type { RoomState } from "../../packages/sync-protocol/src/types.ts";
+import { RoomManager } from "../../apps/server/src/sync-rooms.ts";
 
 function makeState(over: Partial<RoomState> = {}): RoomState {
   return {
@@ -203,4 +205,154 @@ test("虚拟时钟：倍速与暂停", () => {
   vc.pause();
   t = 9000;
   assert.equal(vc.getCurrentTimeMs(), 10_000);
+});
+
+// ── SyncClient 观众手势补播 & 重连定时器清理 ──────────────
+class FakeWS {
+  static instances: FakeWS[] = [];
+  readyState = 1;
+  sent: string[] = [];
+  private listeners = new Map<string, ((ev: unknown) => void)[]>();
+  constructor(_url: string, _protocols?: string | string[]) {
+    FakeWS.instances.push(this);
+  }
+  send(data: string): void {
+    this.sent.push(data);
+  }
+  close(code = 1000, reason = ""): void {
+    this.readyState = 3;
+    this.emit("close", { code, reason });
+  }
+  addEventListener(type: string, fn: (ev: unknown) => void): void {
+    const arr = this.listeners.get(type) ?? [];
+    arr.push(fn);
+    this.listeners.set(type, arr);
+  }
+  emit(type: string, ev: unknown = {}): void {
+    for (const fn of this.listeners.get(type) ?? []) fn(ev);
+  }
+}
+
+test("SyncClient 观众 resumeFromGesture 不发 cmd 且先 seek 到目标位置", async () => {
+  FakeWS.instances = [];
+  let now = 1000;
+  let blockPlay = true;
+  let gestureCalls = 0;
+  const vc = new VirtualMediaClock({ now: () => now });
+  const adapter: MediaAdapter = {
+    getTimeMs: () => vc.getCurrentTimeMs(),
+    isPaused: () => vc.isPaused(),
+    getRate: () => vc.getRate(),
+    play: async () => {
+      if (blockPlay) throw new Error("NotAllowedError");
+      vc.play();
+    },
+    pause: () => vc.pause(),
+    seek: (ms) => vc.seek(ms),
+    setRate: (r) => vc.setRate(r),
+  };
+  const noopTimers = {
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+  };
+  const client = new SyncClient({
+    wsUrl: "ws://localhost/ws?room=r1",
+    role: "viewer",
+    media: adapter,
+    now: () => now,
+    timers: noopTimers,
+    WebSocketImpl: FakeWS,
+    onGestureNeeded: () => {
+      gestureCalls++;
+    },
+  });
+  client.connect();
+  const sock = FakeWS.instances[0];
+  sock.emit("open");
+  sock.sent = [];
+
+  // 房主在 t=1000 时于 30_000ms 开播，观众自动播放被拦
+  client.ingestServerMessage({
+    t: "state",
+    roomId: "r1",
+    revision: 1,
+    mediaRevision: 1,
+    mediaId: "m_1",
+    mediaMeta: { name: "a.mkv" },
+    paused: false,
+    positionMs: 30_000,
+    rate: 1.5,
+    serverTimeMs: 1000,
+    actorId: "host",
+    action: "play",
+  });
+  await Promise.resolve();
+  assert.equal(gestureCalls, 1, "自动播放被拦应触发 onGestureNeeded");
+  assert.equal(vc.isPaused(), true);
+
+  // 4 秒后用户点击「加入播放」：目标位置 = 30_000 + 4000 * 1.5 = 36_000
+  now = 5000;
+  blockPlay = false;
+  await client.resumeFromGesture();
+  assert.equal(vc.isPaused(), false);
+  assert.equal(vc.getRate(), 1.5);
+  assert.equal(vc.getCurrentTimeMs(), 36_000);
+  const sentCmds = sock.sent.map((s) => JSON.parse(s) as { t: string }).filter((m) => m.t === "cmd");
+  assert.equal(sentCmds.length, 0, "观众点击加入播放绝不向服务端发送 cmd");
+});
+
+test("SyncClient disconnect 取消待执行的重连定时器", () => {
+  FakeWS.instances = [];
+  let nextHandle = 1;
+  const timeouts = new Map<number, () => void>();
+  const timers = {
+    setInterval: () => nextHandle++,
+    clearInterval: () => {},
+    setTimeout: (fn: () => void) => {
+      const id = nextHandle++;
+      timeouts.set(id, fn);
+      return id;
+    },
+    clearTimeout: (h: unknown) => {
+      timeouts.delete(h as number);
+    },
+  };
+  const vc = new VirtualMediaClock({});
+  const client = new SyncClient({
+    wsUrl: "ws://localhost/ws?room=r1",
+    role: "viewer",
+    media: {
+      getTimeMs: () => vc.getCurrentTimeMs(),
+      isPaused: () => vc.isPaused(),
+      getRate: () => vc.getRate(),
+      play: () => vc.play(),
+      pause: () => vc.pause(),
+      seek: (ms) => vc.seek(ms),
+      setRate: (r) => vc.setRate(r),
+    },
+    timers,
+    WebSocketImpl: FakeWS,
+  });
+  client.connect();
+  const sock = FakeWS.instances[0];
+  sock.emit("close", { code: 1006, reason: "drop" });
+  assert.equal(timeouts.size, 1, "断线应安排重连定时器");
+  client.disconnect();
+  assert.equal(timeouts.size, 0, "disconnect 应清理重连定时器");
+  assert.equal(FakeWS.instances.length, 1);
+});
+
+// ── RoomManager.stamp 严格单调性 ───────────────────────────
+test("RoomManager.stamp 同毫秒与时钟回拨下仍严格递增", () => {
+  let now = 1000;
+  const rm = new RoomManager({ now: () => now });
+  assert.equal(rm.stamp(), 1000);
+  assert.equal(rm.stamp(), 1001);
+  assert.equal(rm.stamp(), 1002);
+  now = 800; // 系统时钟回拨
+  assert.equal(rm.stamp(), 1003);
+  now = 2000;
+  assert.equal(rm.stamp(), 2000);
 });

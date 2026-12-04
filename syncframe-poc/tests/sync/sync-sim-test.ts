@@ -13,7 +13,9 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { rmSync } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import WebSocket from "ws";
@@ -60,9 +62,11 @@ function percentile(sorted: number[], p: number): number {
 // ── 服务端子进程 ──────────────────────────────────────────
 
 let serverProc: ChildProcess | null = null;
+let dataDir = "";
 
 async function startServer(): Promise<void> {
   const inject = RTT > 0;
+  dataDir = path.join(tmpdir(), `syncframe-sim-${Date.now()}-${process.pid}`);
   serverProc = spawn(
     process.execPath,
     ["--import", "tsx", "apps/server/src/index.ts"],
@@ -71,7 +75,7 @@ async function startServer(): Promise<void> {
       env: {
         ...process.env,
         SERVER_PORT: String(PORT),
-        DATA_DIR: path.join(process.env.TEMP ?? "/tmp", "syncframe-sim-" + String(Date.now())),
+        DATA_DIR: dataDir,
         ADMIN_USERNAME: ADMIN_USER,
         ADMIN_PASSWORD: ADMIN_PASS,
         SYNC_INJECT_LATENCY_MS: inject ? String(RTT / 2) : "0",
@@ -100,6 +104,10 @@ async function startServer(): Promise<void> {
 
 function stopServer(): void {
   serverProc?.kill();
+  if (dataDir) {
+    rmSync(dataDir, { recursive: true, force: true });
+    dataDir = "";
+  }
 }
 
 // ── 仿真客户端 ────────────────────────────────────────────

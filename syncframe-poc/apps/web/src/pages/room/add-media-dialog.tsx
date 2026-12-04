@@ -13,7 +13,6 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
 import {
   Select,
   SelectContent,
@@ -45,27 +44,43 @@ export function AddMediaDialog({ open, onOpenChange, roomId, memberToken, userTo
   const [pathProvider, setPathProvider] = useState("");
   const [pathValue, setPathValue] = useState("");
   const [browseProvider, setBrowseProvider] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const openlist = useMemo(() => providers.filter((p) => p.kind === "openlist"), [providers]);
   const biliBound = loadBiliCredential() !== null;
 
   const submitDirect = async (): Promise<void> => {
-    if (!directUrl.trim()) return;
-    const ok = await actions.registerMedia({ provider: "direct", name: directName.trim(), url: directUrl.trim() });
-    if (ok) setDirectUrl("");
+    if (busy || !directUrl.trim()) return;
+    setBusy(true);
+    try {
+      const ok = await actions.registerMedia({ provider: "direct", name: directName.trim(), url: directUrl.trim() });
+      if (ok) setDirectUrl("");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submitBili = async (): Promise<void> => {
-    if (!biliUrl.trim()) return;
-    const ok = await actions.registerMedia({ provider: "bilibili", url: biliUrl.trim() });
-    if (ok) setBiliUrl("");
+    if (busy || !biliBound || !biliUrl.trim()) return;
+    setBusy(true);
+    try {
+      const ok = await actions.registerMedia({ provider: "bilibili", url: biliUrl.trim() });
+      if (ok) setBiliUrl("");
+    } finally {
+      setBusy(false);
+    }
   };
 
   const submitPath = async (): Promise<void> => {
-    if (!pathProvider) return;
-    if (!pathValue.trim()) return;
-    const ok = await actions.registerMedia({ provider: pathProvider, path: pathValue.trim() });
-    if (ok) setPathValue("");
+    const selectedProvider = pathProvider || openlist[0]?.id || "";
+    if (busy || !selectedProvider || !pathValue.trim()) return;
+    setBusy(true);
+    try {
+      const ok = await actions.registerMedia({ provider: selectedProvider, path: pathValue.trim() });
+      if (ok) setPathValue("");
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -75,7 +90,12 @@ export function AddMediaDialog({ open, onOpenChange, roomId, memberToken, userTo
           <DialogTitle>添加影片</DialogTitle>
           <DialogDescription className="sr-only">直链、B 站链接或 OpenList 媒体库</DialogDescription>
         </DialogHeader>
-        <Tabs defaultValue="direct" orientation="vertical" className="flex flex-col gap-4 sm:flex-row">
+        <Tabs
+          defaultValue="direct"
+          orientation="vertical"
+          className="flex flex-col gap-4 sm:flex-row"
+          onValueChange={() => onStatus("", false)}
+        >
           <TabsList className="h-auto flex-row justify-start overflow-x-auto sm:w-[132px] sm:flex-col sm:items-stretch sm:justify-start">
             <TabsTrigger value="direct" className="justify-start sm:justify-start">
               直链
@@ -102,15 +122,21 @@ export function AddMediaDialog({ open, onOpenChange, roomId, memberToken, userTo
                 maxLength={128}
                 value={directName}
                 onChange={(e) => setDirectName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void submitDirect();
+                }}
               />
               <Input
                 className="mt-2"
                 placeholder="直链视频地址（http/https）"
                 value={directUrl}
                 onChange={(e) => setDirectUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void submitDirect();
+                }}
               />
-              <Button className="mt-3 w-full" onClick={() => void submitDirect()}>
-                添加到播放列表
+              <Button className="mt-3 w-full" disabled={busy || !directUrl.trim()} onClick={() => void submitDirect()}>
+                {busy ? "添加中…" : "添加到播放列表"}
               </Button>
             </TabsContent>
 
@@ -142,9 +168,12 @@ export function AddMediaDialog({ open, onOpenChange, roomId, memberToken, userTo
                 placeholder="B 站链接或 BV / av 号（也支持 ep / ss 番剧链接）"
                 value={biliUrl}
                 onChange={(e) => setBiliUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") void submitBili();
+                }}
               />
-              <Button className="mt-3 w-full" disabled={!biliBound} onClick={() => void submitBili()}>
-                {biliBound ? "添加到播放列表" : "请先在账户设置登录 B 站"}
+              <Button className="mt-3 w-full" disabled={busy || !biliBound || !biliUrl.trim()} onClick={() => void submitBili()}>
+                {!biliBound ? "请先在账户设置登录 B 站" : busy ? "添加中…" : "添加到播放列表"}
               </Button>
             </TabsContent>
 
@@ -188,9 +217,12 @@ export function AddMediaDialog({ open, onOpenChange, roomId, memberToken, userTo
                     placeholder="OpenList 文件路径，如 /movies/a.mkv"
                     value={pathValue}
                     onChange={(e) => setPathValue(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void submitPath();
+                    }}
                   />
-                  <Button className="mt-3 w-full" onClick={() => void submitPath()}>
-                    添加到播放列表
+                  <Button className="mt-3 w-full" disabled={busy || !pathValue.trim()} onClick={() => void submitPath()}>
+                    {busy ? "添加中…" : "添加到播放列表"}
                   </Button>
                 </TabsContent>
               </>

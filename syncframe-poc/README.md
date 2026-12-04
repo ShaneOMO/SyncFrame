@@ -1,16 +1,35 @@
 # SyncFrame 代码目录
 
 多人同步观影室全部代码（pnpm workspaces：apps + packages + tests）。
-运行、部署与环境变量说明见仓库根目录的 [README](../README.md)。
+运行、部署与完整说明见仓库根目录的 [README](../README.md)。
 
 ## 结构
 
 ```text
-apps/web/                  # Vite 前端：大厅 lobby.html（入口）/ 房间 room.html（移动端自适应）
-apps/server/               # Node 后端：REST 鉴权 + WebSocket 同步房间 + 媒体 provider 解析
+apps/web/                  # Vite + React 前端（lobby.html / room.html / settings.html / public/ 静态脚本）
+apps/server/               # Node 后端（REST 鉴权 + WS 同步房间 + 媒体解析 + SQLite WAL 持久化 store.ts）
 packages/sync-protocol/    # 同步协议包（时钟偏移、跟随纠偏、消息校验、SyncClient）
 packages/openlist-adapter/ # OpenList API 适配器
-tests/                     # p2 协议仿真 / p3 安全 + UI 冒烟 / p4 provider 单测 + 移动端检查
+tests/
+├── sync/                  # p2 协议单测（protocol-unit） / 仿真 / 浏览器同步与冒烟
+├── p3/                    # 安全测试 / 无头 E2E / 大厅 UI 冒烟 / 移动端布局检查
+└── p4/                    # B 站、OpenList（openlist-adapter.test.ts）与持久化单元测试
 ```
 
-媒体来源（provider）：房主本人账户的 OpenList（登录后在 provider 配置中保存凭据）、Bilibili（可选 SESSDATA）、内置直链与 B 站解析（免配置）。Bilibili 流由服务端反代（`/stream` 透传 Range）。注册已关闭：管理员由 `ADMIN_USERNAME`/`ADMIN_PASSWORD` 环境变量初始化，负责创建全部账户。
+## 媒体来源与持久化
+
+- **直链**：免配置，添加后直接播放。
+- **B 站链接**：仅限 SyncFrame 登录用户；完整可续期凭据只保存在用户当前浏览器的 `localStorage`，服务端仅按请求进行扫码、续期与播放地址解析，不保存凭据也不代理视频字节，播放时由浏览器直连 B 站 CDN。
+- **OpenList 媒体库 / 路径**：房主本人在账户设置保存 OpenList 凭据到服务端；播放时由服务端 `/stream` 透传 Range / HEAD 代理，绕过网盘存储 CORS 限制。
+- **数据持久化与账户**：通过 Node 内置 `node:sqlite`（WAL 模式）持久化至 `DATA_DIR/syncframe.db`。注册已关闭，管理员由 `ADMIN_USERNAME` / `ADMIN_PASSWORD` 环境变量初始化并管理其余账户。
+
+## 常用命令
+
+```bash
+pnpm run typecheck     # 全仓含前后端与测试类型检查
+pnpm run build         # 前端生产构建（输出至 apps/web/dist）
+pnpm run test          # 类型检查 + 全部单测 + 安全测试 + 无头 E2E
+pnpm run test:unit     # 协议、B 站、OpenList 与持久化单元测试
+pnpm run p2:sim        # 同步协议仿真（可设 SYNC_SIM_RTT=100 模拟 WAN）
+pnpm run test:browser  # p3:ui + p4:mobile + p2:browser（需本机 Chrome / Chromium / Edge）
+```

@@ -45,9 +45,9 @@ let hostProviderId = "";
 /** 房主当前成员令牌。 */
 let hostToken: string;
 
-function wsConnect(url: string): Promise<WebSocket> {
+function wsConnect(url: string, protocols?: string | string[]): Promise<WebSocket> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url);
+    const ws = protocols ? new WebSocket(url, protocols) : new WebSocket(url);
     const timer = setTimeout(() => {
       ws.terminate();
       reject(new Error("WS 连接超时"));
@@ -107,7 +107,7 @@ before(async () => {
 });
 
 after(async () => {
-  server.proc.kill();
+  await server.stop();
   await stub.close();
 });
 
@@ -280,6 +280,14 @@ test("WS 入场：无令牌 / 伪造令牌 → 拒绝；有效观众令牌 → w
   const roster = (welcome.members as { id: string; kind: string }[]).find((m) => m.id === v.data.clientId);
   assert.equal(roster?.kind, "guest");
   ws.close();
+
+  // 子协议鉴权（浏览器主路径：不进 URL）
+  const wsProto = await wsConnect(`${WS_BASE}/ws?room=${created.roomId}`, ["syncframe.v1", `sf.token.${v.data.memberToken}`]);
+  assert.equal(wsProto.protocol, "syncframe.v1");
+  const welcomeProto = await firstMessage(wsProto);
+  assert.equal(welcomeProto.t, "welcome");
+  assert.equal(welcomeProto.you, v.data.clientId);
+  wsProto.close();
 });
 
 test("浏览/搜索：观众 403（不能浏览未授权目录），无令牌 401，房主 200（需本人 provider）", async () => {
@@ -523,6 +531,105 @@ test("邀请码轮换：旧码立即失效，新码可加入；观众无权重�
   assert.equal(withNew.status, 200, "新邀请码应可加入");
   // 后续用例若以邀请码加入，使用新码
   created.inviteCode = newCode;
+});
+
+test("删除媒体：删直链不误删 OpenList 字幕；删 OpenList 视频后旧 /stream 票据立即失效", async () => {
+  const r = await createRoom(BASE, "删除媒体测试房", hostUserToken);
+  assert.equal(r.status, 200);
+  const rid = r.data.roomId;
+  const tok = r.data.memberToken;
+
+  const olReg = await postJson(
+    BASE,
+    `/api/rooms/${rid}/media`,
+    { provider: hostProviderId, path: "/movies/a.mkv" },
+    tok,
+    { "X-User-Token": hostUserToken },
+  );
+  assert.equal(olReg.status, 200);
+  const olVideoId = String(olReg.data.mediaId);
+  const olSubId = String(((olReg.data.related as { mediaId: string }[]) ?? [])[0]?.mediaId ?? "");
+  assert.ok(olSubId, "应自动注册字幕");
+
+  const directReg = await postJson(
+    BASE,
+    `/api/rooms/${rid}/media`,
+    { provider: "direct", name: "测试直链", url: "https://example.com/clip.mp4" },
+    tok,
+  );
+  assert.equal(directReg.status, 200);
+  const directId = String(directReg.data.mediaId);
+
+  const vg = await getJson(BASE, `/api/rooms/${rid}/media/${olVideoId}/grant`, tok);
+  const sg = await getJson(BASE, `/api/rooms/${rid}/media/${olSubId}/grant`, tok);
+  assert.equal(vg.status, 200);
+  assert.equal(sg.status, 200);
+  const videoStreamUrl = String(vg.data.url);
+  const subStreamUrl = String(sg.data.url);
+
+  // 删除直链视频：不能误删 OpenList 外挂字幕
+  const delDirect = await fetch(`${BASE}/api/rooms/${rid}/media/${directId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  assert.equal(delDirect.status, 200);
+  const listAfterDirect = await getJson(BASE, `/api/rooms/${rid}/media`, tok);
+  const idsAfterDirect = ((listAfterDirect.data.media as { mediaId: string }[]) ?? []).map((m) => m.mediaId);
+  assert.ok(idsAfterDirect.includes(olSubId), "删直链后 OpenList 字幕必须保留");
+  assert.equal((await fetch(`${BASE}${subStreamUrl}`, { headers: { Range: "bytes=0-15" } })).status, 206);
+
+  // 删除 OpenList 视频：联动删除同目录字幕，且旧 /stream 票据立刻失效（401）
+  const delOl = await fetch(`${BASE}/api/rooms/${rid}/media/${olVideoId}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${tok}` },
+  });
+  assert.equal(delOl.status, 200);
+  const listAfterOl = await getJson(BASE, `/api/rooms/${rid}/media`, tok);
+  assert.equal(((listAfterOl.data.media as unknown[]) ?? []).length, 0);
+  assert.equal((await fetch(`${BASE}${videoStreamUrl}`, { headers: { Range: "bytes=0-15" } })).status, 401);
+  assert.equal((await fetch(`${BASE}${subStreamUrl}`, { headers: { Range: "bytes=0-15" } })).status, 401);
+});
+
+test("删除房间：在线 WS 收到 4003 且原有 /stream 票据与会话失效", async () => {
+  const r = await createRoom(BASE, "删除房间测试", hostUserToken);
+  assert.equal(r.status, 200);
+  const rid = r.data.roomId;
+  const tok = r.data.memberToken;
+
+  const reg = await postJson(
+    BASE,
+    `/api/rooms/${rid}/media`,
+    { provider: hostProviderId, path: "/movies/b.mp4" },
+    tok,
+    { "X-User-Token": hostUserToken },
+  );
+  const grant = await getJson(BASE, `/api/rooms/${rid}/media/${String(reg.data.mediaId)}/grant`, tok);
+  assert.equal(grant.status, 200);
+  const streamUrl = String(grant.data.url);
+
+  const ws = await wsConnect(`${WS_BASE}/ws?room=${rid}`, ["syncframe.v1", `sf.token.${tok}`]);
+  await firstMessage(ws);
+  const closed = new Promise<number>((resolve) => {
+    ws.once("close", (code) => resolve(code));
+  });
+
+  const del = await fetch(`${BASE}/api/rooms/${rid}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${hostUserToken}` },
+  });
+  assert.equal(del.status, 200);
+  assert.equal(await closed, 4003, "房间被删除时在线成员 WS 应收到 4003");
+  assert.equal((await fetch(`${BASE}${streamUrl}`, { headers: { Range: "bytes=0-15" } })).status, 401);
+  assert.equal((await getJson(BASE, `/api/rooms/${rid}/session`, tok)).status, 401);
+});
+
+test("异常请求：非法 JSON 返回 400（非 500）", async () => {
+  const res = await fetch(`${BASE}/api/rooms`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${hostUserToken}` },
+    body: "{not-json",
+  });
+  assert.equal(res.status, 400);
 });
 
 test("限流：join 端点 60s 超过 20 次 → 429", async () => {

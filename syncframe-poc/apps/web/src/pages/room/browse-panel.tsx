@@ -119,7 +119,6 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
   }, [roomId, providerId, authedGet, onStatus]);
 
   // provider 切换 / 首次挂载时重载根目录。
-  const first = useRef(true);
   useEffect(() => {
     void loadDir("/", 1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -135,8 +134,6 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
     if (searchMode.current) void doSearch(searchMode.current.keywords, searchMode.current.parent, p);
     else void loadDir(path.trim() || "/", p);
   };
-
-  void first;
 
   return (
     <div>

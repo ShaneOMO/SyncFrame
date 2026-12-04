@@ -8,9 +8,7 @@
   <!-- 入口路由：/ 与 /lobby.html 等价。生产 nginx 直接索引 lobby.html，
        这里主要兜住 Vite 开发服务器（其根路径无默认文档）。 -->
   <meta http-equiv="refresh" content="0; url=/lobby.html" />
-  <script>
-    location.replace("/lobby.html" + location.search + location.hash);
-  </script>
+  <script src="/redirect-lobby.js"></script>
   <style>
     html, body { height: 100%; }
     body {

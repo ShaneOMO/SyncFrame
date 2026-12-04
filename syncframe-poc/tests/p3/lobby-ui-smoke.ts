@@ -5,11 +5,22 @@
  */
 
 import { spawn, type ChildProcess } from "node:child_process";
+import { rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { existsSync } from "node:fs";
 import { chromium, type Page } from "playwright-core";
 import { startOpenListStub } from "./openlist-stub.ts";
-import { ADMIN_PASS, ADMIN_USER, createUserAsAdmin, loginUser, postJson, repoRoot } from "./room-api.ts";
+import {
+  ADMIN_PASS,
+  ADMIN_USER,
+  browserLaunchArgs,
+  createUserAsAdmin,
+  findSystemBrowser,
+  loginUser,
+  postJson,
+  repoRoot,
+  resolveViteBin,
+} from "./room-api.ts";
 
 const BACKEND_PORT = 8940;
 const STUB_PORT = 8941;
@@ -49,13 +60,14 @@ async function waitSyncRole(page: Page, role: "host" | "viewer"): Promise<void> 
 
 async function main(): Promise<void> {
   console.log("\n=== P3 大厅 UI 冒烟（React 版） ===\n");
+  const dataDir = path.join(tmpdir(), `syncframe-ui-${Date.now()}`);
   const stub = await startOpenListStub(STUB_PORT);
   const server = spawn(process.execPath, ["--import", "tsx", "apps/server/src/index.ts"], {
     cwd: repoRoot,
     env: {
       ...process.env,
       SERVER_PORT: String(BACKEND_PORT),
-      DATA_DIR: path.join(process.env.TEMP ?? "/tmp", `syncframe-ui-${Date.now()}`),
+      DATA_DIR: dataDir,
       ADMIN_USERNAME: ADMIN_USER,
       ADMIN_PASSWORD: ADMIN_PASS,
     },
@@ -63,26 +75,25 @@ async function main(): Promise<void> {
   });
   server.stderr?.on("data", (d) => process.stderr.write(d));
   children.push(server);
-  const vite = spawn(process.execPath, [path.join(repoRoot, "node_modules/vite/bin/vite.js"), "--port", String(WEB_PORT), "--strictPort"], {
+  const vite = spawn(process.execPath, [resolveViteBin(), "--port", String(WEB_PORT), "--strictPort"], {
     cwd: path.join(repoRoot, "apps/web"),
     env: { ...process.env, SYNC_BACKEND_PORT: String(BACKEND_PORT) },
     stdio: ["ignore", "pipe", "pipe"],
   });
   vite.stderr?.on("data", (d) => process.stderr.write(d));
   children.push(vite);
-  await waitHttp(`http://localhost:${BACKEND_PORT}/api/health`);
-  await waitHttp(`${WEB}/lobby.html`);
-  const adminToken = await loginUser(`http://localhost:${BACKEND_PORT}`, ADMIN_USER, ADMIN_PASS);
-  await createUserAsAdmin(`http://localhost:${BACKEND_PORT}`, adminToken, "member1", "memberpw123");
 
-  const executablePath = [
-    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-    "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-  ].find((p) => existsSync(p));
-  if (!executablePath) throw new Error("未找到系统 Chrome/Edge");
-
-  const browser = await chromium.launch({ executablePath, headless: true });
+  const browser = await chromium.launch({
+    executablePath: findSystemBrowser(),
+    headless: true,
+    args: browserLaunchArgs(),
+  });
   try {
+    await waitHttp(`http://localhost:${BACKEND_PORT}/api/health`);
+    await waitHttp(`${WEB}/lobby.html`);
+    const adminToken = await loginUser(`http://localhost:${BACKEND_PORT}`, ADMIN_USER, ADMIN_PASS);
+    await createUserAsAdmin(`http://localhost:${BACKEND_PORT}`, adminToken, "member1", "memberpw123");
+
     // ── 场景 1：房主链路 ─────────────────────────────
     const ctx1 = await browser.newContext();
     const host = await ctx1.newPage();
@@ -143,6 +154,12 @@ async function main(): Promise<void> {
     const invite = await host.evaluate(() => sessionStorage.getItem(`syncframe-invite-${new URL(location.href).searchParams.get("room")}`) ?? "");
     check("邀请码已存会话（8 位）", /^[A-Z2-9]{8}$/.test(invite), invite);
 
+    // 删除房间弹窗应展示房间名而非内部 GUID
+    await host.getByRole("button", { name: "删除房间" }).click();
+    const delHeading = await host.getByRole("alertdialog").getByRole("heading").innerText();
+    check("删除房间确认弹窗展示房间名而非 GUID", delHeading.includes("UI房间") && !delHeading.includes(roomId), delHeading);
+    await host.getByRole("alertdialog").getByRole("button", { name: "取消" }).click();
+
     // 邀请链接携带 room+key
     await host.getByRole("button", { name: "邀请" }).click();
     const inviteLinkVal = await host.locator("#invite-link").inputValue();
@@ -152,9 +169,13 @@ async function main(): Promise<void> {
       inviteLinkVal,
     );
 
-    // 添加影片弹窗：OpenList 媒体库页签 + 目录浏览
+    // 添加影片弹窗：先验证非法直链错误提示能正确回显，再切到 OpenList 媒体库浏览
     await host.getByRole("button", { name: "＋ 添加影片" }).click();
     const mediaDialog = host.getByRole("dialog");
+    await mediaDialog.getByPlaceholder("直链视频地址（http/https）").fill("ftp://bad.example/x.mp4");
+    await mediaDialog.getByRole("button", { name: "添加到播放列表" }).click();
+    await mediaDialog.getByText(/添加失败/).waitFor({ timeout: 10_000 });
+    check("添加影片弹窗错误提示正常显示", true);
     await mediaDialog.getByRole("tab", { name: "OpenList 媒体库" }).click();
     await mediaDialog.getByText("桩").first().waitFor();
     check("浏览面板含 provider（桩）", true);
@@ -235,8 +256,9 @@ async function main(): Promise<void> {
     process.exitCode = failures === 0 ? 0 : 1;
   } finally {
     await browser.close().catch(() => {});
-    for (const c of children) c.kill();
+    for (const c of children) c.kill("SIGTERM");
     await stub.close();
+    rmSync(dataDir, { recursive: true, force: true });
   }
 }
 

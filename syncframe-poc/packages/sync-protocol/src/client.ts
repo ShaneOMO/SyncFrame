@@ -118,6 +118,7 @@ export class SyncClient {
   private reconnectAt = 1000;
   private reconnects = 0;
   private reconnectTimer: unknown = null;
+  private initPingTimers: unknown[] = [];
   private pingTimer: unknown = null;
   private hbTimer: unknown = null;
   private driftTimer: unknown = null;
@@ -154,6 +155,8 @@ export class SyncClient {
   }
 
   connect(): void {
+    this.closedByUs = false;
+    this.stopTimers();
     const Impl = (this.opts.WebSocketImpl ?? globalThis.WebSocket) as new (
       url: string,
       protocols?: string | string[],
@@ -168,8 +171,14 @@ export class SyncClient {
       this.status(`已连接（${this.opts.role === "host" ? "房主" : "观众"}）`);
       // 连发 3 个 ping 快速收敛初始偏移，再进入周期测量。
       this.sendPing();
-      this.timers.setTimeout(() => this.sendPing(), 400);
-      this.timers.setTimeout(() => this.sendPing(), 900);
+      this.initPingTimers.push(
+        this.timers.setTimeout(() => {
+          if (this.ws === sock) this.sendPing();
+        }, 400),
+        this.timers.setTimeout(() => {
+          if (this.ws === sock) this.sendPing();
+        }, 900),
+      );
       this.pingTimer = this.timers.setInterval(() => this.sendPing(), this.opts.pingIntervalMs ?? 2000);
       if (this.opts.role === "host") {
         this.hbTimer = this.timers.setInterval(() => this.sendHeartbeat(), this.opts.heartbeatMs ?? 8000);
@@ -205,7 +214,10 @@ export class SyncClient {
       this.status("连接断开，重连中…");
       if (this.closedByUs) return;
       this.reconnects++;
-      this.reconnectTimer = this.timers.setTimeout(() => this.connect(), this.reconnectAt);
+      this.reconnectTimer = this.timers.setTimeout(() => {
+        this.reconnectTimer = null;
+        this.connect();
+      }, this.reconnectAt);
       this.reconnectAt = Math.min(this.reconnectAt * 2, 20_000);
     });
 
@@ -249,6 +261,14 @@ export class SyncClient {
       if (t !== null) this.timers.clearInterval(t);
     }
     this.pingTimer = this.hbTimer = this.driftTimer = null;
+    if (this.reconnectTimer !== null) {
+      this.timers.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    for (const t of this.initPingTimers) {
+      this.timers.clearTimeout(t);
+    }
+    this.initPingTimers = [];
   }
 
   private status(line: string): void {
@@ -260,8 +280,12 @@ export class SyncClient {
   }
 
   private sendPing(): void {
+    const now = this.clockNow();
+    for (const [oldId, sentAt] of this.pings) {
+      if (now - sentAt > 30_000) this.pings.delete(oldId);
+    }
     const id = `p${this.pingSeq++}`;
-    this.pings.set(id, this.clockNow());
+    this.pings.set(id, now);
     this.send({ t: "ping", id });
   }
 
@@ -315,7 +339,34 @@ export class SyncClient {
 
   /** 用户手势后的补播（S08 的「点击加入播放」）。 */
   async resumeFromGesture(): Promise<void> {
-    await this.hostPlay();
+    if (this.opts.role === "host") {
+      await this.hostPlay();
+      return;
+    }
+    const media = this.opts.media;
+    const state = this.currentState;
+    if (state) {
+      if (Number.isFinite(state.rate) && media.getRate() !== state.rate) {
+        media.setRate(state.rate);
+      }
+      const { targetMs } = computeTarget(state, this.clock.serverNow());
+      media.seek(targetMs);
+      if (state.paused) {
+        media.pause();
+        this.gesturePending = false;
+        this.status("已同步暂停状态");
+        return;
+      }
+    }
+    try {
+      await media.play();
+      this.gesturePending = false;
+      this.status("已加入播放");
+    } catch {
+      this.gesturePending = true;
+      this.opts.onGestureNeeded?.();
+      this.status("浏览器拦截了自动播放，请点击「加入播放」");
+    }
   }
 
   private sendHeartbeat(): void {
@@ -407,16 +458,25 @@ export class SyncClient {
       else this.corrections++;
     }
 
-    if (state.paused !== media.isPaused()) {
-      if (state.paused) {
-        media.pause();
-      } else {
-        Promise.resolve(media.play()).catch(() => {
-          // 观众自动播放被拦（S08）：本地保持暂停，等用户手势；绝不反过来暂停房间。
-          this.gesturePending = true;
-          this.opts.onGestureNeeded?.();
-          this.status("浏览器拦截了自动播放，请点击「加入播放」");
-        });
+    if (state.paused) {
+      this.gesturePending = false;
+      if (!media.isPaused()) media.pause();
+    } else if (media.isPaused()) {
+      const onPlayRejected = (): void => {
+        // 观众自动播放被拦（S08）：本地保持暂停，等用户手势；绝不反过来暂停房间。
+        this.gesturePending = true;
+        this.opts.onGestureNeeded?.();
+        this.status("浏览器拦截了自动播放，请点击「加入播放」");
+      };
+      try {
+        Promise.resolve(media.play()).then(
+          () => {
+            this.gesturePending = false;
+          },
+          onPlayRejected,
+        );
+      } catch {
+        onPlayRejected();
       }
     }
   }

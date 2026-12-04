@@ -68,6 +68,7 @@ export interface RoomUiState {
   mediaItems: MediaListItem[];
   currentMediaId: string;
   providers: PublicProvider[];
+  addMsg: { text: string; ok: boolean };
 }
 
 export interface RoomActions {
@@ -82,6 +83,7 @@ export interface RoomActions {
   verifySubtitleGrant(item: MediaListItem): Promise<void>;
   removeMediaItem(item: MediaListItem): Promise<void>;
   closeBiliHint(): void;
+  setAddStatus(text: string, warn?: boolean): void;
 }
 
 export type Bootstrap =
@@ -118,7 +120,6 @@ export function useRoom(): Bootstrap {
   const hardDriftMs = Number(params.get("hardDriftMs") ?? 1000);
 
   const [session, setSession] = useState<RoomSession | null>(null);
-  const [booted, setBooted] = useState(false);
   const localUserRef = useRef(loadUser());
   const name = session?.name ?? "";
 
@@ -234,7 +235,6 @@ export function useRoom(): Bootstrap {
   useEffect(() => {
     if (!session || clientRef.current) return;
     const sess = session;
-    const authHeaders = { Authorization: `Bearer ${sess.memberToken}` };
     const localUser = localUserRef.current;
 
     const ui: UiBridge = {
@@ -312,6 +312,7 @@ export function useRoom(): Bootstrap {
       },
       onGestureNeeded: () => setGesture(true),
       onStateApplied: (state) => {
+        if (state.paused) setGesture(false);
         if (mode === "player" && state.mediaId) {
           setMediaBadge({ text: `就绪 · ${state.mediaMeta?.name ?? state.mediaId}`, state: "ok" });
         }
@@ -358,8 +359,6 @@ export function useRoom(): Bootstrap {
 
     const onPageHide = (): void => client.disconnect();
     window.addEventListener("pagehide", onPageHide);
-
-    setBooted(true);
 
     return () => {
       window.clearInterval(tickTimer);
@@ -559,6 +558,7 @@ export function useRoom(): Bootstrap {
         }
       },
       closeBiliHint: () => setBiliHint(false),
+      setAddStatus: (text, warn = false) => setAddMsg({ text, ok: !warn }),
     }),
     [roomId, inviteCode],
   );
@@ -608,9 +608,8 @@ export function useRoom(): Bootstrap {
     mediaItems,
     currentMediaId: stats?.appliedMediaId ?? "",
     providers,
+    addMsg,
   };
-
-  void booted;
 
   return {
     phase: "ready",

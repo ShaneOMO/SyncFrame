@@ -26,6 +26,7 @@ export interface StoredUser {
   hash: string;
   role: string;
   providers?: unknown[];
+  createdAt?: number;
 }
 
 /** 房间记录（与 room-auth.ts 的落盘形态一致，media/members 为 entries 数组）。 */
@@ -56,12 +57,15 @@ export class Store {
     const fresh = !existsSync(file);
     this.db = new DatabaseSync(file);
     this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
       CREATE TABLE IF NOT EXISTS users (
         username   TEXT PRIMARY KEY,
         salt       TEXT NOT NULL,
         hash       TEXT NOT NULL,
         role       TEXT NOT NULL,
-        providers  TEXT NOT NULL DEFAULT '[]'
+        providers  TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL DEFAULT 0
       );
       CREATE TABLE IF NOT EXISTS rooms (
         room_id        TEXT PRIMARY KEY,
@@ -76,7 +80,16 @@ export class Store {
         members        TEXT NOT NULL DEFAULT '[]'
       );
     `);
-    chmodSync(file, 0o600);
+    try {
+      chmodSync(file, 0o600);
+    } catch {
+      /* Windows 或特殊挂载权限下忽略 */
+    }
+    // 旧库补列：users.created_at
+    const userCols = this.db.prepare("PRAGMA table_info(users)").all() as { name: string }[];
+    if (!userCols.some((c) => c.name === "created_at")) {
+      this.db.exec("ALTER TABLE users ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0");
+    }
     // 旧库补列：room_name（房间名与房主名解耦前创建的库没有这一列）。
     const cols = this.db.prepare("PRAGMA table_info(rooms)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "room_name")) {
@@ -122,11 +135,25 @@ export class Store {
   loadUsers(): StoredUser[] {
     if (!this.db) return [];
     return this.db
-      .prepare("SELECT username, salt, hash, role, providers FROM users")
+      .prepare("SELECT username, salt, hash, role, providers, created_at FROM users")
       .all()
       .map((row) => {
-        const r = row as { username: string; salt: string; hash: string; role: string; providers: string };
-        return { ...r, providers: JSON.parse(r.providers) as unknown[] };
+        const r = row as {
+          username: string;
+          salt: string;
+          hash: string;
+          role: string;
+          providers: string;
+          created_at?: number;
+        };
+        return {
+          username: r.username,
+          salt: r.salt,
+          hash: r.hash,
+          role: r.role,
+          providers: JSON.parse(r.providers) as unknown[],
+          createdAt: r.created_at ?? 0,
+        };
       });
   }
 
@@ -134,11 +161,11 @@ export class Store {
     if (!this.db) return;
     this.db
       .prepare(
-        `INSERT INTO users (username, salt, hash, role, providers) VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO users (username, salt, hash, role, providers, created_at) VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(username) DO UPDATE SET salt=excluded.salt, hash=excluded.hash,
-           role=excluded.role, providers=excluded.providers`,
+           role=excluded.role, providers=excluded.providers, created_at=excluded.created_at`,
       )
-      .run(u.username, u.salt, u.hash, u.role, JSON.stringify(u.providers ?? []));
+      .run(u.username, u.salt, u.hash, u.role, JSON.stringify(u.providers ?? []), u.createdAt ?? 0);
   }
 
   deleteUser(username: string): void {

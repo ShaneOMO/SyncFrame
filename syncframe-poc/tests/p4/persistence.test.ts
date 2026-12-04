@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { Store } from "../../apps/server/src/store.ts";
 import { UserAccounts } from "../../apps/server/src/user-accounts.ts";
 import { RoomRegistry } from "../../apps/server/src/room-auth.ts";
 
@@ -94,6 +95,66 @@ test("房间持久化：房间/成员令牌/邀请码/媒体映射重启后恢�
     assert.ok(r2.isRoomOwner(room.roomId, "alice"));
     r.close();
     r2.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("共享 Store：账户 createdAt 持久保留，removeMedia 精准清理同片字幕并持久化", () => {
+  const dir = tempDir();
+  try {
+    const store1 = new Store(dir);
+    const accounts1 = new UserAccounts(store1);
+    const registry1 = new RoomRegistry({ store: store1, isAdmin: (u) => accounts1.isAdmin(u) });
+
+    assert.equal(accounts1.initAdmin("admin", "adminpw123"), true);
+    assert.equal(accounts1.createUser("admin", "bob", "pw123456").ok, true);
+    const adminToken = accounts1.login("admin", "adminpw123")!;
+    const bobUser = accounts1.listUsers("admin")?.find((u) => u.username === "bob");
+    assert.ok(adminToken && bobUser && bobUser.createdAt > 0, "新用户应记录真实 createdAt");
+
+    const { room, member } = registry1.createRoom("bob", { roomName: "共享库房间" });
+    const regA = registry1.registerMedia(
+      room.roomId,
+      member,
+      "/movies/a.mkv",
+      { name: "a.mkv", size: 100 },
+      [{ name: "a.srt", size: 10 }],
+    );
+    const regB = registry1.registerMedia(
+      room.roomId,
+      member,
+      "/movies/b.mkv",
+      { name: "b.mkv", size: 200 },
+      [{ name: "b.srt", size: 20 }],
+    );
+    const regDirect = registry1.registerMedia(room.roomId, member, "", { name: "直链", size: 0 }, [], {
+      provider: "直链",
+      directUrl: "https://example.com/c.mp4",
+    });
+    assert.ok("mediaId" in regA && "mediaId" in regB && "mediaId" in regDirect);
+
+    // 删直链不误删同房间 OpenList 字幕；删 a.mkv 只删 a.srt，保留 b.mkv 和 b.srt
+    assert.equal(registry1.removeMedia(room.roomId, regDirect.mediaId, member.clientId), true);
+    assert.equal(registry1.listMedia(room.roomId)?.length, 4);
+    assert.equal(registry1.removeMedia(room.roomId, regA.mediaId, member.clientId), true);
+    const names = registry1.listMedia(room.roomId)?.map((m) => m.name) ?? [];
+    assert.deepEqual(names, ["b.mkv", "b.srt"]);
+
+    // UserAccounts / RoomRegistry 不拥有共享 store，close() 安全且不提前关闭 store
+    accounts1.close();
+    registry1.close();
+    assert.equal(store1.loadUsers().length, 2);
+    store1.close();
+
+    // 重启恢复检查
+    const store2 = new Store(dir);
+    const accounts2 = new UserAccounts(store2);
+    const registry2 = new RoomRegistry({ store: store2 });
+    const bobAfter = accounts2.listUsers("admin")?.find((u) => u.username === "bob");
+    assert.equal(bobAfter?.createdAt, bobUser.createdAt);
+    assert.deepEqual(registry2.listMedia(room.roomId)?.map((m) => m.name), ["b.mkv", "b.srt"]);
+    store2.close();
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -23,12 +23,12 @@ export function LogoMark({ className }: { className?: string }) {
 export function AppHeader({ children }: { children?: ReactNode }) {
   return (
     <header className="sticky top-0 z-20 border-b bg-background/70 backdrop-blur-xl">
-      <div className="mx-auto flex h-14 max-w-5xl items-center gap-2 px-4">
-        <a className="inline-flex items-center gap-2.5 font-semibold tracking-wide" href="/lobby.html" aria-label="SyncFrame 首页">
+      <div className="mx-auto flex min-h-14 max-w-5xl flex-wrap items-center gap-x-2 gap-y-1 px-3 py-1 sm:px-4">
+        <a className="inline-flex shrink-0 items-center gap-2.5 font-semibold tracking-wide" href="/lobby.html" aria-label="SyncFrame 首页">
           <LogoMark className="text-primary" />
           SyncFrame
         </a>
-        <nav className="ml-auto flex items-center gap-1">
+        <nav className="ml-auto flex flex-wrap items-center gap-1">
           {children}
           <ThemeToggle />
         </nav>
