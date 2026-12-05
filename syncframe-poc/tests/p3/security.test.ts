@@ -377,7 +377,7 @@ test("注册媒体：观众 403；房主用本人 provider 注册成功返回不
   );
   assert.equal(traversal.status, 400);
 
-  // 幂等：同路径重复注册返回同一 mediaId
+  // 幂等：同路径重复注册返回同一 mediaId 且标记 duplicate: true
   const again = await postJson(
     BASE,
     `/api/rooms/${created.roomId}/media`,
@@ -386,6 +386,7 @@ test("注册媒体：观众 403；房主用本人 provider 注册成功返回不
     { "X-User-Token": hostUserToken },
   );
   assert.equal(again.data.mediaId, hostReg.data.mediaId);
+  assert.equal(again.data.duplicate, true);
 });
 
 async function registeredMediaId(): Promise<string> {

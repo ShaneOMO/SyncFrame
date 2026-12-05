@@ -260,8 +260,8 @@ async function main(): Promise<void> {
     const v3m = await joinViewer("V3");
     const v3 = await openClient(browser, "V3", "viewer", ROOM, v3m);
     await sleep(2500);
-    const t3 = await mediaTime(v3);
-    check("S05 新观众落在播放位置（±1.5s）", Math.abs(t3 - 200_000 - 2500) < 1500, `v3=${Math.round(t3)}`);
+    const [t3, th] = await Promise.all([mediaTime(v3), mediaTime(host)]);
+    check("S05 新观众落在播放位置（±1.5s）", t3 > 200_000 && Math.abs(t3 - th) < 1500, `v3=${Math.round(t3)} host=${Math.round(th)}`);
 
     console.log(`— T-sync 稳态漂移采样（15s × 3 观众）—`);
     const driftSamples: number[] = [];

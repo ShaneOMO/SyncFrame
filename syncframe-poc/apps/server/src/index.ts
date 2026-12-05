@@ -55,24 +55,15 @@ import { createReadStream } from "node:fs";
 import { stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocketServer } from "ws";
-import { OpenListAdapterError, OpenListClient } from "@syncframe/openlist-adapter";
 import { RoomManager } from "./sync-rooms.ts";
 import { RoomRegistry, tokenFingerprint } from "./room-auth.ts";
-import type { MediaEntry, MemberRecord } from "./room-auth.ts";
+import type { MemberRecord } from "./room-auth.ts";
 import { Store } from "./store.ts";
 import { UserAccounts } from "./user-accounts.ts";
-import {
-  BilibiliClient,
-  biliCredentialCookie,
-  credentialFingerprint,
-  getPlayUrlCached,
-  parseBiliCredential,
-  parseVideoId,
-  requireDirectBilibiliPlay,
-  type BiliCredential,
-} from "./bilibili.ts";
+import { biliCredentialCookie, parseBiliCredential, type BiliCredential } from "./bilibili.ts";
 import { fetchNavInfo, pollQrLogin, startQrLogin } from "./bilibili-login.ts";
 import { prepareBiliCredential } from "./bilibili-refresh.ts";
+import { createMediaProviders, ProviderError } from "./providers/index.ts";
 
 const PORT = Number(process.env.SERVER_PORT ?? 8787);
 
@@ -115,11 +106,8 @@ const registry = new RoomRegistry({
   },
 });
 
-// 房主私有 OpenList provider 的客户端缓存（凭据不出服务端）。
-const userClients = new Map<string, { client: OpenListClient; baseUrl: string }>();
+const { registry: mediaProviders, openlist: openlistProvider } = createMediaProviders({ accounts });
 
-class BiliAuthRequired extends Error {}
-class BiliUserRequired extends Error {}
 class HttpError extends Error {
   readonly status: number;
   constructor(status: number, message: string) {
@@ -133,42 +121,22 @@ function requestBiliCredential(req: IncomingMessage): BiliCredential | null {
   return typeof raw === "string" ? parseBiliCredential(raw) : null;
 }
 
-function bilibiliClientFor(credential: BiliCredential): BilibiliClient {
-  return new BilibiliClient({ cookie: biliCredentialCookie(credential), buvid3: credential.buvid3 });
+function requestAuthUser(req: IncomingMessage): string | null {
+  return accounts.authenticate(
+    typeof req.headers["x-user-token"] === "string" ? req.headers["x-user-token"] : null,
+  );
 }
 
-async function userOpenListClient(username: string, providerId: string): Promise<{ client: OpenListClient; baseUrl: string } | null> {
-  const user = accounts.getUser(username);
-  const cfg = user?.providers.get(providerId);
-  if (!cfg || cfg.kind !== "openlist") return null;
-  const key = `${username}:${providerId}`;
-  let cached = userClients.get(key);
-  if (!cached) {
-    cached = { client: new OpenListClient({ baseUrl: cfg.baseUrl, timeoutMs: 15_000 }), baseUrl: cfg.baseUrl };
-    await cached.client.login(cfg.username, cfg.password);
-    userClients.set(key, cached);
+function sendProviderError(res: ServerResponse, err: unknown): void {
+  if (err instanceof ProviderError) {
+    sendJson(res, err.status, {
+      error: err.message,
+      ...(err.code ? { code: err.code } : {}),
+      ...(err.extra ?? {}),
+    });
+    return;
   }
-  return cached;
-}
-
-/** 调用 OpenList 客户端；若遇到 401 令牌过期则清除缓存并重登录重试一次。 */
-async function withUserOpenList<T>(
-  username: string,
-  providerId: string,
-  fn: (ol: { client: OpenListClient; baseUrl: string }) => Promise<T>,
-): Promise<T | null> {
-  const ol = await userOpenListClient(username, providerId);
-  if (!ol) return null;
-  try {
-    return await fn(ol);
-  } catch (err) {
-    const authExpired = err instanceof OpenListAdapterError && (err.apiCode === 401 || err.httpStatus === 401);
-    if (!authExpired) throw err;
-    userClients.delete(`${username}:${providerId}`);
-    const fresh = await userOpenListClient(username, providerId);
-    if (!fresh) return null;
-    return await fn(fresh);
-  }
+  sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
 }
 
 // P2：同步房间。延迟注入用于仿真 WAN（单向延迟=RTT/2），见 tests/sync。
@@ -271,68 +239,6 @@ function requireMember(
     return null;
   }
   return member;
-}
-
-// ── OpenList 解析（服务端代理解析，OpenList 令牌不出服务端）────────────────
-
-async function resolveWithClient(
-  olClient: OpenListClient,
-  baseUrl: string,
-  filePath: string,
-  userAgent: string,
-): Promise<{
-  name: string;
-  size: number;
-  url: string;
-  related: { name: string; size: number }[];
-}> {
-  const detail = await olClient.getFile(filePath, { userAgent: userAgent || "SyncFrame-PoC/0.1" });
-  const proxy = `${baseUrl.replace(/\/+$/, "")}/d${filePath.startsWith("/") ? "" : "/"}${filePath}${
-    detail.sign ? `?sign=${encodeURIComponent(detail.sign)}` : ""
-  }`;
-  // 优先 raw_url；服务端跟随重定向链得到最终地址（CORS/签名敏感规避，见 P1）。
-  const initial = detail.raw_url ?? proxy;
-  const { url: finalUrl } = await resolveRedirectChain(initial);
-  return {
-    name: detail.name,
-    size: detail.size,
-    url: finalUrl,
-    related: (detail.related ?? []).map((r) => ({ name: r.name, size: r.size })),
-  };
-}
-
-/** 重定向地址基本防护：仅 http/https、不允许携带凭证、限制跳数。
- *  注意：不拦截私网地址——用户的 OpenList 可能部署在局域网。 */
-function assertSafeRedirectUrl(url: string): void {
-  const parsed = new URL(url);
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error(`重定向目标协议不允许: ${parsed.protocol}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("重定向目标不允许包含凭证");
-  }
-}
-
-/** 用 HEAD 手动跟随重定向（最多 5 跳），返回最终地址；HEAD 失败时返回当前地址 */
-async function resolveRedirectChain(url: string): Promise<{ url: string; redirectCount: number }> {
-  let current = url;
-  for (let i = 0; i < 5; i++) {
-    let res: Response;
-    try {
-      res = await fetch(current, { method: "HEAD", redirect: "manual" });
-    } catch {
-      return { url: current, redirectCount: i };
-    }
-    if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get("location");
-      if (!loc) return { url: current, redirectCount: i };
-      current = new URL(loc, current).toString();
-      assertSafeRedirectUrl(current);
-    } else {
-      return { url: current, redirectCount: i };
-    }
-  }
-  return { url: current, redirectCount: 5 };
 }
 
 /** 校验 X-User-Token 并确认该账户是房间创建者（provider 操作只允许房主本人账户）。返回 null 时已写出响应。 */
@@ -494,9 +400,7 @@ async function handleAdminDeleteUser(req: IncomingMessage, res: ServerResponse, 
     return;
   }
   // 被删用户的 OpenList 客户端缓存一并失效。
-  for (const key of [...userClients.keys()]) {
-    if (key.startsWith(`${username}:`)) userClients.delete(key);
-  }
+  openlistProvider.invalidateUser(username);
   sendJson(res, 200, { ok: true });
 }
 
@@ -525,9 +429,7 @@ async function handleSetProviders(req: IncomingMessage, res: ServerResponse, bod
     return;
   }
   // 凭据变更后丢弃该用户的 OpenList 客户端缓存（下次 grant 重新登录）。
-  for (const key of [...userClients.keys()]) {
-    if (key.startsWith(`${username}:`)) userClients.delete(key);
-  }
+  openlistProvider.invalidateUser(username);
   sendJson(res, 200, { providers: accounts.listProviders(username) });
 }
 
@@ -685,26 +587,10 @@ async function handleBrowse(req: IncomingMessage, res: ServerResponse, url: URL,
   const dirPath = url.searchParams.get("path") ?? "/";
   const page = Math.max(1, Number(url.searchParams.get("page") ?? "1") || 1);
   try {
-    const data = await withUserOpenList(owner, providerId, (ol) => ol.client.listDir(dirPath, { page, perPage: 100 }));
-    if (!data) {
-      sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
-      return;
-    }
-    const perPage = 100;
-    sendJson(res, 200, {
-      path: dirPath,
-      parent: dirnameOf(dirPath),
-      page,
-      totalPages: Math.max(1, Math.ceil((data.total ?? 0) / perPage)),
-      content: (data.content ?? []).map((c) => ({
-        name: c.name,
-        path: c.path ?? (dirPath === "/" ? `/${c.name}` : `${dirPath.replace(/\/+$/, "")}/${c.name}`),
-        isDir: Boolean(c.is_dir),
-        size: c.size ?? 0,
-      })),
-    });
+    const result = await openlistProvider.browse(owner, providerId, dirPath, page);
+    sendJson(res, 200, result);
   } catch (err) {
-    sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+    sendProviderError(res, err);
   }
 }
 
@@ -730,33 +616,11 @@ async function handleSearch(req: IncomingMessage, res: ServerResponse, url: URL,
     return;
   }
   try {
-    const data = await withUserOpenList(owner, providerId, (ol) => ol.client.search(keywords, { parent, page, perPage: 50 }));
-    if (!data) {
-      sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
-      return;
-    }
-    const perPage = 50;
-    sendJson(res, 200, {
-      keywords,
-      page,
-      totalPages: Math.max(1, Math.ceil((data.total ?? 0) / perPage)),
-      content: (data.content ?? []).map((c) => ({
-        name: c.name,
-        parent: c.parent ?? "/",
-        isDir: Boolean(c.is_dir),
-        size: c.size ?? 0,
-      })),
-    });
+    const result = await openlistProvider.search(owner, providerId, keywords, parent, page);
+    sendJson(res, 200, result);
   } catch (err) {
-    sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+    sendProviderError(res, err);
   }
-}
-
-function dirnameOf(p: string): string {
-  if (!p || p === "/") return "/";
-  const trimmed = p.replace(/\/+$/, "");
-  const i = trimmed.lastIndexOf("/");
-  return i <= 0 ? "/" : trimmed.slice(0, i);
 }
 
 async function handleRegisterMedia(
@@ -768,109 +632,30 @@ async function handleRegisterMedia(
   const member = requireMember(req, res, roomId, { hostOnly: true });
   if (!member) return;
   const parsed = readJsonBody(body);
-  const provider = typeof parsed.provider === "string" ? parsed.provider.trim() : "";
-  // 直链 provider：手动添加 {name, url}，注册即最终地址。
-  if (provider === "direct") {
-    const name = (typeof parsed.name === "string" ? parsed.name.trim() : "").slice(0, 128) || "直链视频";
-    const url = typeof parsed.url === "string" ? parsed.url.trim() : "";
-    if (!url) {
-      sendJson(res, 400, { error: "缺少 url" });
-      return;
-    }
-    try {
-      const result = registry.registerMedia(roomId, member, "", { name, size: 0 }, [], { provider: "直链", directUrl: url });
-      if ("error" in result) {
-        sendJson(res, 400, { error: result.error });
-        return;
-      }
-      sendJson(res, 200, { mediaId: result.mediaId, name, size: 0, related: result.related, provider: "直链" });
-    } catch (err) {
-      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
-    }
-    return;
-  }
-  // B 站只在这里鉴权与解析元数据；完整凭据即用即弃，媒体字节不得经过云端。
-  if (provider === "bilibili" || provider.startsWith("bilibili:")) {
-    const credential = requestBiliCredential(req);
-    if (!credential) {
-      sendJson(res, 401, { error: "请先在本浏览器登录自己的 B 站账号", code: "BILI_AUTH_REQUIRED" });
-      return;
-    }
-    const rawUrl = typeof parsed.url === "string" ? parsed.url : (typeof parsed.bvid === "string" ? parsed.bvid : "");
-    const ref = parseVideoId(rawUrl);
-    if (!ref) {
-      sendJson(res, 400, { error: "无法识别 bilibili 视频（支持 BV 号 / av 号 / 视频或番剧链接 / ep、ss 号）" });
-      return;
-    }
-    let prepared: Awaited<ReturnType<typeof prepareBiliCredential>> | null = null;
-    try {
-      prepared = await prepareBiliCredential(credential);
-      const bc = bilibiliClientFor(prepared.credential);
-      const info = ref.epId || ref.seasonId
-        ? await bc.getBangumiInfo({ epId: ref.epId, seasonId: ref.seasonId })
-        : await bc.getVideoInfo(ref);
-      const result = registry.registerMedia(roomId, member, "", { name: info.title, size: 0 }, [], {
-        provider: "哔哩哔哩",
-        bilibili: { bvid: info.bvid, cid: info.cid, aid: info.aid, epId: info.epId },
-      });
-      if ("error" in result) {
-        sendJson(res, 403, { error: result.error });
-        return;
-      }
-      sendJson(res, 200, {
-        mediaId: result.mediaId,
-        name: info.title,
-        size: 0,
-        related: result.related,
-        provider: "哔哩哔哩",
-        ...(prepared.changed ? { biliCredential: prepared.credential } : {}),
-      });
-    } catch (err) {
-      sendJson(res, 502, {
-        error: err instanceof Error ? err.message : String(err),
-        ...(prepared?.changed ? { biliCredential: prepared.credential } : {}),
-      });
-    }
-    return;
-  }
-  const filePath = typeof parsed.path === "string" ? parsed.path : "";
-  if (!filePath) {
-    sendJson(res, 400, { error: "缺少 path 参数" });
-    return;
-  }
-  if (!provider) {
-    sendJson(res, 400, { error: "缺少 provider（环境变量 OpenList 已移除，请选择账户 provider）" });
-    return;
-  }
-  if (!filePath.startsWith("/") || filePath.split("/").includes("..")) {
-    sendJson(res, 400, { error: "非法路径" });
-    return;
-  }
-  // OpenList provider：必须用房间创建者本人的账户（X-User-Token）。
-  const owner = requireRoomOwner(req, res, roomId);
-  if (!owner) return;
-  const user = accounts.getUser(owner)!;
-  const providerCfg = user.providers.get(provider);
+  const authUser = requestAuthUser(req);
+  const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "SyncFrame-PoC/0.1";
   try {
-    const detail = await withUserOpenList(owner, provider, (ol) =>
-      resolveWithClient(ol.client, ol.baseUrl, filePath, "SyncFrame-PoC/0.1"),
+    const result = await mediaProviders.registerMedia(
+      registry,
+      {
+        provider: typeof parsed.provider === "string" ? parsed.provider.trim() : "",
+        name: typeof parsed.name === "string" ? parsed.name : undefined,
+        url: typeof parsed.url === "string" ? parsed.url : undefined,
+        bvid: typeof parsed.bvid === "string" ? parsed.bvid : undefined,
+        path: typeof parsed.path === "string" ? parsed.path : undefined,
+      },
+      {
+        roomId,
+        member,
+        authUser,
+        isRoomOwner: Boolean(authUser && registry.isRoomOwner(roomId, authUser)),
+        biliCredential: requestBiliCredential(req),
+        userAgent: ua,
+      },
     );
-    if (!detail || !providerCfg) {
-      sendJson(res, 403, { error: "provider 不存在或不属于房间创建者" });
-      return;
-    }
-    const result = registry.registerMedia(roomId, member, filePath, { name: detail.name, size: detail.size }, detail.related, {
-      provider: providerCfg.label,
-      providerOwner: owner,
-      providerId: provider,
-    });
-    if ("error" in result) {
-      sendJson(res, 403, { error: result.error });
-      return;
-    }
-    sendJson(res, 200, { mediaId: result.mediaId, name: detail.name, size: detail.size, related: result.related, provider: providerCfg.label });
+    sendJson(res, 200, result);
   } catch (err) {
-    sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+    sendProviderError(res, err);
   }
 }
 
@@ -930,26 +715,6 @@ function issueStreamUrl(
   return `/api/rooms/${encodeURIComponent(roomId)}/media/${encodeURIComponent(mediaId)}/stream?ticket=${encodeURIComponent(ticket)}`;
 }
 
-/**
- * 解析 B 站播放地址。完整凭据只在本请求内使用，解析完即丢弃。
- * 只下发浏览器可直连的 CDN 地址；没有可用节点时失败，绝不签发云端反代票据。
- */
-async function resolveBilibiliMedia(entry: MediaEntry, credential: BiliCredential) {
-  const play = await getPlayUrlCached(
-    bilibiliClientFor(credential),
-    { bvid: entry.bilibili!.bvid, cid: entry.bilibili!.cid, epId: entry.bilibili!.epId },
-    credentialFingerprint(biliCredentialCookie(credential, true)),
-  );
-  const direct = requireDirectBilibiliPlay(play);
-  return {
-    url: direct.url,
-    audioUrl: direct.audioUrl,
-    direct: true,
-    name: entry.name,
-    size: 0,
-  };
-}
-
 async function handleGrant(
   req: IncomingMessage,
   res: ServerResponse,
@@ -961,57 +726,30 @@ async function handleGrant(
     sendJson(res, 401, { error: "成员令牌无效或已过期" });
     return;
   }
-  const credential = requestBiliCredential(req);
-  let prepared: Awaited<ReturnType<typeof prepareBiliCredential>> | null = null;
+  const ua = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : "SyncFrame-PoC/0.1";
   try {
-    prepared = registry.isBilibiliMedia(roomId, mediaId) && credential && member.kind === "user"
-      ? await prepareBiliCredential(credential)
-      : null;
-    const grant = await registry.grant(roomId, mediaId, member, async (entry) => {
-      if (entry.bilibili) {
-        if (member.kind !== "user") throw new BiliUserRequired("B 站视频仅限 SyncFrame 登录用户观看");
-        if (!prepared) throw new BiliAuthRequired("请先在本浏览器登录自己的 B 站账号");
-        return resolveBilibiliMedia(entry, prepared.credential);
-      }
-      // OpenList provider：用注册者（房间创建者）的凭据解析（凭据不出服务端）。
-      if (entry.providerOwner && entry.providerId) {
-        const ua = req.headers["user-agent"] ?? "SyncFrame-PoC/0.1";
-        const result = await withUserOpenList(entry.providerOwner, entry.providerId, async (ol) => {
-          const resolved = await resolveWithClient(ol.client, ol.baseUrl, entry.path, ua);
-          return { baseUrl: ol.baseUrl, resolved };
-        });
-        if (!result) throw new Error("provider 不可用");
-        // 跨域修复：网盘存储后端不对浏览器放行 CORS，movi-player 的 fetch/Range 拉流会被拦截。
-        // OpenList 走 /stream 票据反代（票据绑定已解析的上游地址，Range/HEAD 透传），
-        // 带 OpenList 源站 Referer（部分存储防盗链校验）与播放端 UA（部分存储按 UA 校验）。
-        const streamUrl = issueStreamUrl(roomId, mediaId, member, "video", result.resolved.url, {
-          kind: "openlist",
-          referer: `${result.baseUrl}/`,
-          userAgent: ua,
-          fileName: result.resolved.name,
-        });
-        return { ...result.resolved, url: streamUrl };
-      }
-      throw new Error("媒体来源 provider 不可用");
-    }, prepared ? credentialFingerprint(biliCredentialCookie(prepared.credential, true)) : "anonymous");
+    const grant = await mediaProviders.grantMedia(registry, {
+      roomId,
+      mediaId,
+      member,
+      biliCredential: requestBiliCredential(req),
+      userAgent: ua,
+      issueStreamUrl: (p) =>
+        issueStreamUrl(p.roomId, p.mediaId, p.member, p.track, p.upstreamUrl, {
+          kind: p.kind,
+          referer: p.referer,
+          userAgent: p.userAgent,
+          fileName: p.fileName,
+        }),
+    });
     if (!grant) {
       // 跨房间/未注册 mediaId：404，不暴露存在性（P3 通过门槛：不能越权访问其他媒体）。
       sendJson(res, 404, { error: "媒体不存在或未授权" });
       return;
     }
-    sendJson(res, 200, {
-      ...grant,
-      ...(prepared?.changed ? { biliCredential: prepared.credential } : {}),
-    });
+    sendJson(res, 200, grant);
   } catch (err) {
-    const renewed = prepared?.changed ? { biliCredential: prepared.credential } : {};
-    if (err instanceof BiliUserRequired) {
-      sendJson(res, 403, { error: err.message, code: "BILI_USER_REQUIRED", ...renewed });
-    } else if (err instanceof BiliAuthRequired) {
-      sendJson(res, 401, { error: err.message, code: "BILI_AUTH_REQUIRED", ...renewed });
-    } else {
-      sendJson(res, 502, { error: err instanceof Error ? err.message : String(err), ...renewed });
-    }
+    sendProviderError(res, err);
   }
 }
 

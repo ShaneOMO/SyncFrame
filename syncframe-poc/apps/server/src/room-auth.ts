@@ -115,7 +115,7 @@ export interface GrantResult {
 }
 
 /** resolve 回调返回的媒体地址集合（B 站需要音轨与回落地址）。 */
-interface ResolvedMedia {
+export interface ResolvedMedia {
   url: string;
   name: string;
   size: number;
@@ -123,6 +123,14 @@ interface ResolvedMedia {
   fallbackUrl?: string;
   fallbackAudioUrl?: string;
   direct?: boolean;
+}
+
+export interface RegisterMediaExt {
+  provider?: string;
+  directUrl?: string;
+  providerOwner?: string;
+  providerId?: string;
+  bilibili?: { bvid?: string; cid: number; aid?: number; epId?: number };
 }
 
 interface GrantCacheEntry {
@@ -427,22 +435,15 @@ export class RoomRegistry {
     return member;
   }
 
-  /** 注册媒体：校验路径形态（防穿越），媒体元信息由调用方（已登录 OpenList）提供。
-   *  provider 标签与直链/私有 provider 信息由调用方附带（registerMediaExt）。 */
+  /** 注册媒体额外信息（provider 标签、直链 URL、OpenList 所有者与 id、B 站标识）。 */
   registerMedia(
     roomId: string,
     member: MemberRecord,
     path: string,
     meta: { name: string; size: number },
     related: { name: string; size: number }[] = [],
-    ext: {
-      provider?: string;
-      directUrl?: string;
-      providerOwner?: string;
-      providerId?: string;
-      bilibili?: { bvid?: string; cid: number; aid?: number; epId?: number };
-    } = {},
-  ): { mediaId: string; related: RelatedEntry[] } | { error: string } {
+    ext: RegisterMediaExt = {},
+  ): { mediaId: string; related: RelatedEntry[]; duplicate?: boolean } | { error: string } {
     const room = this.rooms.get(roomId);
     if (!room) return { error: "房间不存在" };
     if (member.role !== "host" || member.clientId !== room.hostClientId) {
@@ -475,9 +476,11 @@ export class RoomRegistry {
           ? entry.bilibili?.epId && ext.bilibili.epId
             ? entry.bilibili.epId === ext.bilibili.epId
             : entry.bilibili?.bvid === ext.bilibili.bvid && entry.bilibili?.cid === ext.bilibili.cid
-          : entry.path === path;
+          : entry.path === path
+            && (entry.providerId ?? "") === (ext.providerId ?? "")
+            && (entry.providerOwner ?? "") === (ext.providerOwner ?? "");
       if (same) {
-        return { mediaId: entry.mediaId, related: this.relatedEntries(room, entry.mediaId) };
+        return { mediaId: entry.mediaId, related: this.relatedEntries(room, entry.mediaId), duplicate: true };
       }
     }
     const mediaId = makeMediaId();
@@ -501,7 +504,12 @@ export class RoomRegistry {
       const dirPrefix = path.slice(0, path.lastIndexOf("/") + 1);
       const subPath = `${dirPrefix}${r.name}`;
       let subId: string;
-      const existing = [...room.media.values()].find((e) => e.path === subPath);
+      const existing = [...room.media.values()].find(
+        (e) =>
+          e.path === subPath
+          && (e.providerId ?? "") === (ext.providerId ?? "")
+          && (e.providerOwner ?? "") === (ext.providerOwner ?? ""),
+      );
       if (existing) {
         subId = existing.mediaId;
       } else {
@@ -521,13 +529,23 @@ export class RoomRegistry {
       registered.push({ mediaId: subId, name: r.name, size: r.size });
     }
     this.persistRoom(room);
-    return { mediaId, related: registered };
+    return { mediaId, related: registered, duplicate: false };
   }
 
-  private relatedEntries(room: RoomRecord, _videoMediaId: string): RelatedEntry[] {
-    // 幂等分支：按字幕扩展名收集已注册项。
+  private relatedEntries(room: RoomRecord, videoMediaId: string): RelatedEntry[] {
+    const video = room.media.get(videoMediaId);
+    if (!video || !video.path.startsWith("/")) return [];
+    const dir = video.path.slice(0, video.path.lastIndexOf("/") + 1);
+    const inSameDir = (p: string): boolean =>
+      p.startsWith("/") && p.startsWith(dir) && !p.slice(dir.length).includes("/");
     return [...room.media.values()]
-      .filter((e) => SUBTITLE_EXTS.has(extOf(e.name)))
+      .filter(
+        (e) =>
+          SUBTITLE_EXTS.has(extOf(e.name))
+          && inSameDir(e.path)
+          && (e.providerId ?? "") === (video.providerId ?? "")
+          && (e.providerOwner ?? "") === (video.providerOwner ?? ""),
+      )
       .map((e) => ({ mediaId: e.mediaId, name: e.name, size: e.size }));
   }
 

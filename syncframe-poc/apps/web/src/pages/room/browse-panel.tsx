@@ -5,6 +5,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ArrowUp, File, Folder, Search } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -49,16 +50,29 @@ interface Props {
   providerId: string;
   onProviderChange: (id: string) => void;
   openlistProviders: { id: string; label: string; baseUrl?: string }[];
-  onPick: (file: { path: string; name: string; size: number }) => void;
+  existingNames?: ReadonlySet<string>;
+  onPick: (file: { path: string; name: string; size: number }) => Promise<void> | void;
   onStatus: (line: string, warn?: boolean) => void;
 }
 
-export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProviderChange, openlistProviders, onPick, onStatus }: Props) {
+export function BrowsePanel({
+  roomId,
+  getToken,
+  getUserToken,
+  providerId,
+  onProviderChange,
+  openlistProviders,
+  existingNames,
+  onPick,
+  onStatus,
+}: Props) {
   const [path, setPath] = useState("/");
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<BrowseItem[]>([]);
   const [page, setPage] = useState(1);
   const [totalPages, setTotalPages] = useState(1);
+  const [inSearchMode, setInSearchMode] = useState(false);
+  const [pickingPath, setPickingPath] = useState<string | null>(null);
   const searchMode = useRef<{ keywords: string; parent: string } | null>(null);
 
   const authedGet = useCallback(async (url: string): Promise<Record<string, unknown>> => {
@@ -82,6 +96,7 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
       const qp = new URLSearchParams({ room: roomId, provider: providerId, path: dir, page: String(p) });
       const data = await authedGet(`/api/browse?${qp}`);
       searchMode.current = null;
+      setInSearchMode(false);
       const cur = Number(data.page ?? 1);
       const total = Number(data.totalPages ?? 1);
       const content = (data.content as BrowseItem[]) ?? [];
@@ -109,6 +124,7 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
       const cur = Number(data.page ?? 1);
       const total = Number(data.totalPages ?? 1);
       searchMode.current = { keywords, parent };
+      setInSearchMode(true);
       setItems(raw);
       setPage(cur);
       setTotalPages(total);
@@ -133,6 +149,16 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
   const goPage = (p: number): void => {
     if (searchMode.current) void doSearch(searchMode.current.keywords, searchMode.current.parent, p);
     else void loadDir(path.trim() || "/", p);
+  };
+
+  const handlePickItem = async (file: BrowseItem): Promise<void> => {
+    if (pickingPath) return;
+    setPickingPath(file.path);
+    try {
+      await onPick(file);
+    } finally {
+      setPickingPath(null);
+    }
   };
 
   return (
@@ -193,6 +219,11 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
           <Search className="size-4" />
           搜索
         </Button>
+        {inSearchMode && (
+          <Button variant="ghost" size="sm" onClick={() => void loadDir(path.trim() || "/", 1)}>
+            返回目录
+          </Button>
+        )}
         <Button variant="ghost" size="sm" disabled={page <= 1} onClick={() => goPage(page - 1)}>
           上一页
         </Button>
@@ -210,6 +241,8 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
           items.map((item) => {
             const isVideo = !item.isDir && VIDEO_EXTS.has(extOf(item.name));
             const clickable = item.isDir || isVideo;
+            const alreadyInList = isVideo && existingNames?.has(item.name);
+            const isPicking = pickingPath === item.path;
             return (
               <div
                 key={item.path}
@@ -220,7 +253,7 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
                 }
                 onClick={() => {
                   if (item.isDir) void loadDir(item.path, 1);
-                  else if (isVideo) onPick(item);
+                  else if (isVideo && !pickingPath) void handlePickItem(item);
                 }}
               >
                 <span className="shrink-0 text-muted-foreground">
@@ -228,17 +261,23 @@ export function BrowsePanel({ roomId, getToken, getUserToken, providerId, onProv
                 </span>
                 <span className="min-w-0 flex-1 truncate">{item.name}</span>
                 <span className="shrink-0 text-xs text-muted-foreground">{item.isDir ? "" : fmtSize(item.size)}</span>
+                {alreadyInList && (
+                  <Badge variant="outline" className="h-5 shrink-0 px-1.5 text-[10px] font-normal text-muted-foreground">
+                    已在列表
+                  </Badge>
+                )}
                 {isVideo && (
                   <Button
                     size="sm"
                     variant="secondary"
                     className="h-6 px-3 text-xs"
+                    disabled={pickingPath !== null}
                     onClick={(e) => {
                       e.stopPropagation();
-                      onPick(item);
+                      void handlePickItem(item);
                     }}
                   >
-                    添加
+                    {isPicking ? "添加中…" : "添加"}
                   </Button>
                 )}
               </div>

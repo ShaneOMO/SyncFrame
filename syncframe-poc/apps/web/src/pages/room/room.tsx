@@ -3,7 +3,7 @@
  * 逻辑全部在 useRoom；本文件只渲染。
  */
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Crown, LogOut, Pencil, Play, Trash2, Users } from "lucide-react";
 import { AppHeader } from "@/components/app-header";
 import { ToastProvider } from "@/components/toaster";
@@ -162,6 +162,11 @@ function RoomPage() {
   const [renameOpen, setRenameOpen] = useState(false);
   const [renameName, setRenameName] = useState("");
   const [renameBusy, setRenameBusy] = useState(false);
+  const mediaItems = room.phase === "ready" ? room.ui.mediaItems : [];
+  const existingMediaNames = useMemo(
+    () => new Set(mediaItems.filter((item) => item.kind === "video").map((item) => item.name)),
+    [mediaItems],
+  );
 
   if (room.phase === "loading") {
     return <div className="flex min-h-screen items-center justify-center text-sm text-muted-foreground">初始化…</div>;
@@ -498,6 +503,7 @@ function RoomPage() {
           memberToken={room.session.memberToken}
           userToken={room.userToken}
           providers={ui.providers}
+          existingMediaNames={existingMediaNames}
           actions={actions}
           msg={ui.addMsg}
           onStatus={actions.setAddStatus}

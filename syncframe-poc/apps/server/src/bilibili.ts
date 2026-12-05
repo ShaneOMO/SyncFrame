@@ -161,6 +161,99 @@ export function parseVideoId(input: string): { bvid?: string; aid?: number; epId
   return null;
 }
 
+/** 从链接或 `BV...?p=2` 提取分 P 号（仅当 P >= 2 时返回，其余返回 undefined）。 */
+export function parseVideoPage(input: string): number | undefined {
+  const s = input.trim();
+  if (!s) return undefined;
+  let raw: string | null = null;
+  try {
+    raw = new URL(s).searchParams.get("p");
+  } catch {
+    const m = /[?&]p=(\d+)/i.exec(s);
+    raw = m ? m[1] : null;
+  }
+  if (!raw || !/^\d+$/.test(raw)) return undefined;
+  const n = Number(raw);
+  return Number.isSafeInteger(n) && n >= 2 ? n : undefined;
+}
+
+function isAllowedBilibiliHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  return host === "b23.tv" || host === "bilibili.com" || host.endsWith(".bilibili.com");
+}
+
+/** 判断输入是否为安全的 b23.tv 短链接（仅允许 http/https，且不能包含凭证）。 */
+export function isB23ShortUrl(input: string): boolean {
+  const s = input.trim();
+  if (!s) return false;
+  try {
+    const u = new URL(s);
+    return (
+      (u.protocol === "http:" || u.protocol === "https:")
+      && !u.username
+      && !u.password
+      && u.hostname.toLowerCase() === "b23.tv"
+      && u.pathname.length > 1
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 解析 b23.tv 短链接重定向目标：手动跟随最多 maxHops 跳，
+ * 严格限制目标为 b23.tv 或 (*.).bilibili.com，防止 SSRF 与凭证泄漏。
+ */
+export async function resolveB23ShortUrl(input: string, maxHops = 3): Promise<string | null> {
+  if (!isB23ShortUrl(input)) return null;
+  let current = new URL(input.trim()).toString();
+  for (let i = 0; i < maxHops; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8_000);
+    let res: Response;
+    try {
+      res = await fetch(current, {
+        method: "GET",
+        redirect: "manual",
+        headers: { "User-Agent": DEFAULT_UA },
+        signal: controller.signal,
+      });
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+    try {
+      await res.body?.cancel().catch(() => {});
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) return current;
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(loc, current);
+        } catch {
+          return null;
+        }
+        if (
+          (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:")
+          || nextUrl.username
+          || nextUrl.password
+          || !isAllowedBilibiliHost(nextUrl.hostname)
+        ) {
+          return null;
+        }
+        current = nextUrl.toString();
+        if (parseVideoId(current)) return current;
+      } else {
+        return current;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return current;
+}
+
 interface BilibiliApiResp<T> {
   code: number;
   message: string;
@@ -211,8 +304,8 @@ export class BilibiliClient {
     return payload;
   }
 
-  /** 视频信息：标题 + 首个分 P 的 cid（PoC 只支持单 P，SynTV 的选 P 后续再加）。 */
-  async getVideoInfo(ref: { bvid?: string; aid?: number }): Promise<BilibiliVideoRef> {
+  /** 视频信息：标题 + 目标分 P（默认 P1）的 cid。 */
+  async getVideoInfo(ref: { bvid?: string; aid?: number }, page?: number): Promise<BilibiliVideoRef> {
     const query = ref.bvid ? `bvid=${encodeURIComponent(ref.bvid)}` : `aid=${ref.aid!}`;
     const data = await this.apiGet<{
       aid: number;
@@ -221,8 +314,17 @@ export class BilibiliClient {
       pic?: string;
       cid: number;
       videos?: number;
+      pages?: { cid: number; page: number; part?: string }[];
     }>(`/x/web-interface/view?${query}`);
     if (!data.cid) throw new BilibiliError("无法获取视频 cid（可能是互动视频/充电专属）");
+    if (page && page > 1 && data.pages?.length) {
+      const target = data.pages.find((p) => p.page === page) ?? data.pages[page - 1];
+      if (target?.cid) {
+        const part = target.part?.trim();
+        const title = (part ? `${data.title} - P${page} ${part}` : `${data.title} - P${page}`).trim();
+        return { aid: data.aid, bvid: data.bvid, cid: target.cid, title, pic: data.pic };
+      }
+    }
     return { aid: data.aid, bvid: data.bvid, cid: data.cid, title: data.title, pic: data.pic };
   }
 
