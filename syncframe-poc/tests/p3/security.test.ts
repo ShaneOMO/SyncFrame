@@ -184,7 +184,7 @@ test("账户管理：非管理员 403；管理员可创建/删除/重置密码",
 });
 
 test("创建房间：返回内部 GUID + 唯一邀请码 + 房主成员令牌", () => {
-  assert.match(created.roomId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.match(created.roomId, /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.match(created.inviteCode, /^[A-Z2-9]{8}$/);
   assert.equal(created.role, "host");
   assert.ok(created.memberToken.length > 20);
@@ -638,6 +638,123 @@ test("删除房间：在线 WS 收到 4003 且原有 /stream 票据与会话失�
   assert.equal(await closed, 4003, "房间被删除时在线成员 WS 应收到 4003");
   assert.equal((await fetch(`${BASE}${streamUrl}`, { headers: { Range: "bytes=0-15" } })).status, 401);
   assert.equal((await getJson(BASE, `/api/rooms/${rid}/session`, tok)).status, 401);
+});
+
+test("删除房间后使用相同房间名和邀请码可重建同一 roomId（且清空影片列表）", async () => {
+  const r1 = await postJson(BASE, "/api/rooms", { name: "可重建房间", inviteCode: "SAME2026" }, hostUserToken);
+  assert.equal(r1.status, 200);
+  const rid1 = String(r1.data.roomId);
+  const tok1 = String(r1.data.memberToken);
+
+  const addRes = await postJson(
+    BASE,
+    `/api/rooms/${rid1}/media`,
+    { provider: "direct", name: "重建前电影", url: "https://example.com/before.mp4" },
+    tok1,
+  );
+  assert.equal(addRes.status, 200);
+
+  const delRes = await fetch(`${BASE}/api/rooms/${rid1}`, {
+    method: "DELETE",
+    headers: { Authorization: `Bearer ${hostUserToken}` },
+  });
+  assert.equal(delRes.status, 200);
+
+  const r2 = await postJson(BASE, "/api/rooms", { name: "可重建房间", inviteCode: "same2026" }, hostUserToken);
+  assert.equal(r2.status, 200);
+  assert.equal(String(r2.data.roomId), rid1, "相同房间名和邀请码应重建同一 roomId");
+  assert.equal(r2.data.inviteCode, "SAME2026");
+
+  const mediaAfter = await getJson(BASE, `/api/rooms/${rid1}/media`, String(r2.data.memberToken));
+  assert.equal(mediaAfter.status, 200);
+  assert.equal(((mediaAfter.data.media as unknown[]) ?? []).length, 0, "重建后的房间影片列表应为空");
+});
+
+test("房间有效期（TTL）：无影片超时自动踢出并清理，有影片且在线时保活直至离线超时", async () => {
+  const TTL_PORT = 8960;
+  const TTL_BASE = `http://localhost:${TTL_PORT}`;
+  const TTL_WS_BASE = `ws://localhost:${TTL_PORT}`;
+  const ttlServer = await startServer(TTL_PORT, {
+    ADMIN_USERNAME: ADMIN_USER,
+    ADMIN_PASSWORD: ADMIN_PASS,
+    ROOM_TTL_MS: "400",
+    ROOM_SWEEP_INTERVAL_MS: "60",
+  });
+  try {
+    const adminToken = await loginUser(TTL_BASE, ADMIN_USER, ADMIN_PASS);
+
+    // 1) 列表与媒体接口返回 TTL 提示；无影片超时后在线 WS 收到 4003 且可同名同码重建
+    const rEmpty = await postJson(TTL_BASE, "/api/rooms", { name: "短命空房", inviteCode: "TTL1" }, adminToken);
+    assert.equal(rEmpty.status, 200);
+    const emptyId = String(rEmpty.data.roomId);
+    const emptyTok = String(rEmpty.data.memberToken);
+
+    const listRes = await getJson(TTL_BASE, "/api/rooms", adminToken);
+    assert.equal(listRes.status, 200);
+    assert.equal(listRes.data.roomTtlMs, 400);
+    const listed = (listRes.data.rooms as { roomId: string; expiryReason: string }[]).find((x) => x.roomId === emptyId);
+    assert.equal(listed?.expiryReason, "no-media");
+
+    const ws1 = await wsConnect(`${TTL_WS_BASE}/ws?room=${emptyId}`, ["syncframe.v1", `sf.token.${emptyTok}`]);
+    await firstMessage(ws1);
+    const ws1Closed = new Promise<number>((resolve) => {
+      ws1.once("close", (code) => resolve(code));
+    });
+    assert.equal(await ws1Closed, 4003, "无影片超时应主动关闭在线 WS（4003）");
+    assert.equal((await getJson(TTL_BASE, `/api/rooms/${emptyId}/session`, emptyTok)).status, 401);
+
+    const recreated = await postJson(TTL_BASE, "/api/rooms", { name: "短命空房", inviteCode: "TTL1" }, adminToken);
+    assert.equal(recreated.status, 200);
+    assert.equal(String(recreated.data.roomId), emptyId, "过期清理后应可用相同房间名和邀请码重建同一 roomId");
+
+    // 2) 有影片 + WS 在线时超过 TTL 仍存活；删片或离线后再超 TTL 自动清理
+    const rLive = await postJson(TTL_BASE, "/api/rooms", { name: "常驻有片房", inviteCode: "LIVE1" }, adminToken);
+    assert.equal(rLive.status, 200);
+    const liveId = String(rLive.data.roomId);
+    const liveTok = String(rLive.data.memberToken);
+
+    const addVid = await postJson(
+      TTL_BASE,
+      `/api/rooms/${liveId}/media`,
+      { provider: "direct", name: "常驻片.mp4", url: "https://example.com/live.mp4" },
+      liveTok,
+    );
+    assert.equal(addVid.status, 200);
+
+    const mediaWithVideo = await getJson(TTL_BASE, `/api/rooms/${liveId}/media`, liveTok);
+    assert.equal(mediaWithVideo.status, 200);
+    assert.equal((mediaWithVideo.data.roomExpiry as { expiryReason?: string } | undefined)?.expiryReason, "inactive");
+
+    const ws2 = await wsConnect(`${TTL_WS_BASE}/ws?room=${liveId}`, ["syncframe.v1", `sf.token.${liveTok}`]);
+    await firstMessage(ws2);
+
+    // 等待超过 ROOM_TTL_MS=400ms，有片且有连接不应被清理
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal((await getJson(TTL_BASE, `/api/rooms/${liveId}/session`, liveTok)).status, 200, "有影片且在线时不应过期");
+
+    // 删掉影片后应切回 no-media，且清理两个房间释放端口前先断开 ws2
+    const delVid = await fetch(`${TTL_BASE}/api/rooms/${liveId}/media/${String(addVid.data.mediaId)}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${liveTok}` },
+    });
+    assert.equal(delVid.status, 200);
+    const mediaEmptyAgain = await getJson(TTL_BASE, `/api/rooms/${liveId}/media`, liveTok);
+    assert.equal((mediaEmptyAgain.data.roomExpiry as { expiryReason?: string } | undefined)?.expiryReason, "no-media");
+
+    // 重新加回视频并断开连接：离线超过 TTL 后因 inactive 过期
+    const addVid2 = await postJson(
+      TTL_BASE,
+      `/api/rooms/${liveId}/media`,
+      { provider: "direct", name: "常驻片2.mp4", url: "https://example.com/live2.mp4" },
+      liveTok,
+    );
+    assert.equal(addVid2.status, 200);
+    ws2.close();
+    await new Promise((r) => setTimeout(r, 650));
+    assert.equal((await getJson(TTL_BASE, `/api/rooms/${liveId}/session`, liveTok)).status, 401, "离线超过 TTL 后应已清理");
+  } finally {
+    await ttlServer.stop();
+  }
 });
 
 test("异常请求：非法 JSON 返回 400（非 500）", async () => {

@@ -37,6 +37,8 @@ export interface StoredRoom {
   inviteCode: string | null;
   createdAt: number;
   lastActiveAt: number;
+  /** 播放列表（不含仅附带的字幕）自何时起为空；null 表示当前已有视频。 */
+  mediaEmptySince?: number | null;
   hostClientId: string;
   hostName: string;
   hostUser: string;
@@ -73,6 +75,7 @@ export class Store {
         host_secret    TEXT NOT NULL,
         created_at     INTEGER NOT NULL,
         last_active_at INTEGER NOT NULL,
+        media_empty_since INTEGER,
         host_client_id TEXT NOT NULL,
         host_name      TEXT NOT NULL,
         host_user      TEXT NOT NULL,
@@ -94,6 +97,9 @@ export class Store {
     const cols = this.db.prepare("PRAGMA table_info(rooms)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "room_name")) {
       this.db.exec("ALTER TABLE rooms ADD COLUMN room_name TEXT");
+    }
+    if (!cols.some((c) => c.name === "media_empty_since")) {
+      this.db.exec("ALTER TABLE rooms ADD COLUMN media_empty_since INTEGER");
     }
     if (fresh) this.migrateFromJson(dataDir);
   }
@@ -188,6 +194,7 @@ export class Store {
           inviteCode: (r.invite_code as string | null) ?? null,
           createdAt: r.created_at as number,
           lastActiveAt: r.last_active_at as number,
+          mediaEmptySince: (r.media_empty_since as number | null) ?? null,
           hostClientId: r.host_client_id as string,
           hostName: r.host_name as string,
           hostUser: r.host_user as string,
@@ -202,12 +209,13 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO rooms (room_id, room_name, invite_code, host_secret, created_at, last_active_at,
-           host_client_id, host_name, host_user, media, members)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           media_empty_since, host_client_id, host_name, host_user, media, members)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(room_id) DO UPDATE SET room_name=excluded.room_name,
            invite_code=excluded.invite_code,
            host_secret=excluded.host_secret, created_at=excluded.created_at,
-           last_active_at=excluded.last_active_at, host_client_id=excluded.host_client_id,
+           last_active_at=excluded.last_active_at, media_empty_since=excluded.media_empty_since,
+           host_client_id=excluded.host_client_id,
            host_name=excluded.host_name, host_user=excluded.host_user,
            media=excluded.media, members=excluded.members`,
       )
@@ -218,6 +226,7 @@ export class Store {
         "",
         r.createdAt,
         r.lastActiveAt,
+        r.mediaEmptySince ?? null,
         r.hostClientId,
         r.hostName,
         r.hostUser,

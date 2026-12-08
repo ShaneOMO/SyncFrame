@@ -1,3 +1,5 @@
+import type { RoomExpiryInfo } from "@/lib/room-expiry";
+
 export interface RoomSession {
   memberToken: string;
   clientId: string;
@@ -8,6 +10,7 @@ export interface RoomSession {
   roomId: string;
   roomName: string;
   expiresAt: number;
+  roomExpiry?: RoomExpiryInfo | null;
 }
 
 export const sessionKey = (roomId: string): string => `syncframe-session-${roomId}`;

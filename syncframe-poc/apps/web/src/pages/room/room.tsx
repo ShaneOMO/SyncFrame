@@ -32,6 +32,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useRoom } from "@/pages/room/useRoom.ts";
 import type { MediaListItem, RoomActions } from "@/pages/room/useRoom.ts";
+import { formatRoomExpiry } from "@/lib/room-expiry";
 import { AddMediaDialog } from "@/pages/room/add-media-dialog.tsx";
 import type { MoviElement } from "@/pages/room/engine.ts";
 
@@ -175,6 +176,7 @@ function RoomPage() {
 
   const { ui, actions } = room;
   const isHost = room.role === "host";
+  const expiryHint = ui.roomExpiry ? formatRoomExpiry(ui.roomExpiry) : null;
   const submitRename = (): void => {
     const trimmed = renameName.trim();
     if (!trimmed || renameBusy) return;
@@ -267,6 +269,18 @@ function RoomPage() {
         <Badge variant={mediaBadgeVariant(ui.mediaBadgeState)} className="max-w-[45ch] truncate rounded-full text-xs">
           {ui.mediaBadgeText}
         </Badge>
+        {expiryHint && (
+          <Badge
+            variant="outline"
+            className={
+              "max-w-full rounded-full text-xs " +
+              (expiryHint.warn ? "border-amber-500/40 text-amber-600 dark:text-amber-400" : "text-muted-foreground")
+            }
+            title={expiryHint.detail}
+          >
+            {expiryHint.label}
+          </Badge>
+        )}
         {/* 成员 chips */}
         <span className="ml-auto flex flex-wrap items-center gap-1">
           {ui.members.map((m) => {
@@ -478,7 +492,9 @@ function RoomPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除房间「{room.roomLabel}」？</AlertDialogTitle>
-            <AlertDialogDescription>删除后无法恢复，房间内所有成员都会被请出。</AlertDialogDescription>
+            <AlertDialogDescription>
+              删除后当前播放列表和成员会话会清除，房间内所有成员都会被请出。之后仍可使用相同的房间名和邀请码重新创建该房间。
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>取消</AlertDialogCancel>

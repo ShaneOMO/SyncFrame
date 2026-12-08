@@ -23,6 +23,8 @@ import { Store } from "./store.ts";
 
 /** 成员令牌有效期：12h（刷新页面/短期断网重连在窗口内免登录）。 */
 export const MEMBER_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+/** 默认房间有效期：7 天无人活动或 7 天无影片列表则自动清理。 */
+export const DEFAULT_ROOM_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 /** grant 结果服务端缓存：同一成员同一 mediaId 60s 内直接复用（签名 URL 短时稳定）。 */
 const GRANT_CACHE_MS = 60_000;
 /** 客户端拿到的 expiresInSec 提示：到期前应重新 grant（刷新签名）。 */
@@ -34,6 +36,14 @@ const SUBTITLE_EXTS = new Set([".srt", ".ass", ".ssa", ".vtt"]);
 
 export type Role = "host" | "viewer";
 export type MemberKind = "user" | "guest";
+export type RoomExpiryReason = "inactive" | "no-media";
+
+export interface RoomExpiryInfo {
+  ttlMs: number;
+  expiresAt: number;
+  expiryReason: RoomExpiryReason;
+  active: boolean;
+}
 
 export interface JoinIdentity {
   username?: string;
@@ -88,8 +98,10 @@ export interface RoomRecord {
   /** 邀请码：null 表示公开房间，任何用户都可直接进入。 */
   inviteCode: string | null;
   createdAt: number;
-  /** 最近一次成员活动（加入/授权）：注册表清扫据此判断闲置。 */
+  /** 最近一次成员活动（加入/授权/WS）：注册表清扫据此判断无人闲置。 */
   lastActiveAt: number;
+  /** 播放列表（不含仅附带的字幕）自何时起为空；null 表示当前已有视频。 */
+  mediaEmptySince: number | null;
   hostClientId: string;
   /** 房主昵称（房间列表展示，= 创建者用户名）。 */
   hostName: string;
@@ -158,6 +170,8 @@ export interface RoomRegistryOptions {
   /** 持久化目录：房间（含成员令牌/邀请码/媒体映射）经 store.ts 落盘 <dataDir>/syncframe.db，
    *  重启恢复（首次启动自动从旧的 rooms.json 迁移）。 */
   dataDir?: string | null;
+  /** 房间有效期（毫秒），默认 7 天（DEFAULT_ROOM_TTL_MS）。 */
+  roomTtlMs?: number;
 }
 
 function makeInviteCode(): string {
@@ -181,6 +195,28 @@ function roomNameKey(name: string): string {
   return name.normalize("NFKC").toLowerCase();
 }
 
+function hasVideoMedia(media: Map<string, MediaEntry>): boolean {
+  for (const entry of media.values()) {
+    if (!SUBTITLE_EXTS.has(extOf(entry.name))) return true;
+  }
+  return false;
+}
+
+/**
+ * 根据房间名（NFKC + 小写）与邀请码（大写；公开房为 null）确定性派生 RFC 9562 UUIDv8 roomId。
+ * 房间到期清理或被删后，以同样的房间名与邀请码重建即可获得完全一致的 roomId 与邀请链接。
+ */
+export function deriveRoomId(roomName: string, inviteCode: string | null): string {
+  const nameKey = roomNameKey(roomName.trim().slice(0, 24));
+  const scope = inviteCode === null ? "public" : `invite\0${inviteCode.trim().toUpperCase()}`;
+  const hash = createHash("sha256").update(`syncframe-room-v1\0${scope}\0${nameKey}`).digest();
+  const bytes = Buffer.from(hash.subarray(0, 16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x80;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString("hex");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 export class RoomRegistry {
   private readonly rooms = new Map<string, RoomRecord>();
   private readonly now: () => number;
@@ -188,11 +224,13 @@ export class RoomRegistry {
   private readonly isAdmin?: (username: string) => boolean;
   private readonly store: Store | null;
   private readonly ownsStore: boolean;
+  private readonly roomTtlMs: number;
 
   constructor(opts: RoomRegistryOptions = {}) {
     this.now = opts.now ?? Date.now;
     this.onAudit = opts.onAudit ?? (() => {});
     this.isAdmin = opts.isAdmin;
+    this.roomTtlMs = opts.roomTtlMs && opts.roomTtlMs > 0 ? opts.roomTtlMs : DEFAULT_ROOM_TTL_MS;
     if (opts.store !== undefined) {
       this.store = opts.store;
       this.ownsStore = false;
@@ -205,6 +243,8 @@ export class RoomRegistry {
     }
     if (!this.store) return;
     for (const r of this.store.loadRooms()) {
+      const media = new Map((r.media ?? []) as [string, MediaEntry][]);
+      const mediaEmptySince = hasVideoMedia(media) ? null : (r.mediaEmptySince ?? r.lastActiveAt);
       this.rooms.set(r.roomId, {
         roomId: r.roomId,
         // 兼容旧版数据：无 roomName 的旧房间回落为房主名（旧版两者本就是同一字段）。
@@ -213,10 +253,11 @@ export class RoomRegistry {
         inviteCode: r.inviteCode ?? null,
         createdAt: r.createdAt,
         lastActiveAt: r.lastActiveAt,
+        mediaEmptySince,
         hostClientId: r.hostClientId,
         hostName: r.hostName,
         hostUser: r.hostUser,
-        media: new Map((r.media ?? []) as [string, MediaEntry][]),
+        media,
         members: new Map(((r.members ?? []) as [string, MemberRecord][]).map(([token, member]) => {
           const isOwner = member.clientId === r.hostClientId || member.username === r.hostUser;
           return [token, {
@@ -229,6 +270,10 @@ export class RoomRegistry {
         })),
       });
     }
+  }
+
+  getRoomTtlMs(): number {
+    return this.roomTtlMs;
   }
 
   /**
@@ -245,6 +290,7 @@ export class RoomRegistry {
         inviteCode: r.inviteCode,
         createdAt: r.createdAt,
         lastActiveAt: r.lastActiveAt,
+        mediaEmptySince: r.mediaEmptySince,
         hostClientId: r.hostClientId,
         hostName: r.hostName,
         hostUser: r.hostUser,
@@ -313,8 +359,6 @@ export class RoomRegistry {
     const roomName = (opts.roomName ?? "").trim().slice(0, 24);
     if (!username || !roomName) throw new Error("房间名不能为空");
     if (this.roomNameTaken(roomName)) throw new Error(`房间名 ${roomName} 已被占用`);
-    let roomId = randomUUID();
-    while (this.rooms.has(roomId)) roomId = randomUUID();
     let inviteCode: string | null;
     if (opts.inviteCode !== undefined) {
       inviteCode = opts.inviteCode.toUpperCase();
@@ -323,12 +367,17 @@ export class RoomRegistry {
     } else {
       inviteCode = opts.noInvite ? null : this.unusedInviteCode();
     }
+    let roomId = deriveRoomId(roomName, inviteCode);
+    // 碰撞防护：仅当在世房间改名且轮换邀请码后，原 (roomName, inviteCode) 仍与在世 roomId 冲突时才回退随机 UUID。
+    while (this.rooms.has(roomId)) roomId = randomUUID();
+    const now = this.now();
     const room: RoomRecord = {
       roomId,
       roomName,
       inviteCode,
-      createdAt: this.now(),
-      lastActiveAt: this.now(),
+      createdAt: now,
+      lastActiveAt: now,
+      mediaEmptySince: now,
       hostClientId: randomUUID(),
       hostName: username,
       hostUser: username,
@@ -491,6 +540,7 @@ export class RoomRegistry {
             && (entry.providerId ?? "") === (ext.providerId ?? "")
             && (entry.providerOwner ?? "") === (ext.providerOwner ?? "");
       if (same) {
+        room.lastActiveAt = this.now();
         return { mediaId: entry.mediaId, related: this.relatedEntries(room, entry.mediaId), duplicate: true };
       }
     }
@@ -539,6 +589,8 @@ export class RoomRegistry {
       }
       registered.push({ mediaId: subId, name: r.name, size: r.size });
     }
+    room.lastActiveAt = this.now();
+    if (hasVideoMedia(room.media)) room.mediaEmptySince = null;
     this.persistRoom(room);
     return { mediaId, related: registered, duplicate: false };
   }
@@ -626,24 +678,105 @@ export class RoomRegistry {
         }
       }
     }
+    room.lastActiveAt = this.now();
+    if (!hasVideoMedia(room.media)) room.mediaEmptySince ??= this.now();
     this.persistRoom(room);
     this.audit({ roomId, action: "media:remove", clientId, mediaId });
     return true;
   }
 
-  /** 大厅展示内部房间标识、房间名、房主昵称、在线人数和加入策略。 */
-  listRooms(viewer?: string): { roomId: string; roomName: string; hostName: string; createdAt: number; memberCount: number; mediaCount: number; hasInvite: boolean; owned: boolean; deletable: boolean }[] {
-    return [...this.rooms.values()].map((r) => ({
-      roomId: r.roomId,
-      roomName: r.roomName,
-      hostName: r.hostName,
-      createdAt: r.createdAt,
-      memberCount: r.members.size,
-      mediaCount: r.media.size,
-      hasInvite: r.inviteCode !== null,
-      owned: viewer === r.hostUser,
-      deletable: viewer !== undefined && (viewer === r.hostUser || this.isAdmin?.(viewer) === true),
-    }));
+  /** 刷新房间最后活动时间（如 WS 入场/消息/离开）；按需落盘。 */
+  touchActivity(roomId: string, opts: { persist?: boolean } = {}): void {
+    const room = this.rooms.get(roomId);
+    if (!room) return;
+    room.lastActiveAt = this.now();
+    if (opts.persist) this.persistRoom(room);
+  }
+
+  private computeExpiry(room: RoomRecord, onlineCount: number): RoomExpiryInfo {
+    const now = this.now();
+    const ttlMs = this.roomTtlMs;
+    const mediaDeadline = room.mediaEmptySince !== null ? room.mediaEmptySince + ttlMs : null;
+    if (onlineCount > 0) {
+      if (mediaDeadline !== null) {
+        return { ttlMs, expiresAt: mediaDeadline, expiryReason: "no-media", active: false };
+      }
+      return { ttlMs, expiresAt: now + ttlMs, expiryReason: "inactive", active: true };
+    }
+    const inactiveDeadline = room.lastActiveAt + ttlMs;
+    if (mediaDeadline !== null && mediaDeadline <= inactiveDeadline) {
+      return { ttlMs, expiresAt: mediaDeadline, expiryReason: "no-media", active: false };
+    }
+    return { ttlMs, expiresAt: inactiveDeadline, expiryReason: "inactive", active: false };
+  }
+
+  /** 获取单个房间的有效期计算结果（用于成员会话/播放列表接口提示）。 */
+  getRoomExpiry(roomId: string, onlineCount = 0): RoomExpiryInfo | null {
+    const room = this.rooms.get(roomId);
+    if (!room) return null;
+    return this.computeExpiry(room, onlineCount);
+  }
+
+  /**
+   * 清理过期房间：无人活动超过 TTL，或影片列表为空超过 TTL（任一满足即清理）。
+   * 返回被清理的房间列表，供外层同步关闭在线 WS 与吊销流票据。
+   */
+  sweepExpiredRooms(onlineCountOf: (roomId: string) => number = () => 0): { roomId: string; reason: RoomExpiryReason }[] {
+    const now = this.now();
+    const expired: { roomId: string; reason: RoomExpiryReason }[] = [];
+    for (const room of [...this.rooms.values()]) {
+      const onlineCount = onlineCountOf(room.roomId);
+      const inactiveExpired = onlineCount === 0 && now - room.lastActiveAt >= this.roomTtlMs;
+      const noMediaExpired = room.mediaEmptySince !== null && now - room.mediaEmptySince >= this.roomTtlMs;
+      if (!inactiveExpired && !noMediaExpired) continue;
+      const reason: RoomExpiryReason =
+        noMediaExpired && (!inactiveExpired || room.mediaEmptySince! <= room.lastActiveAt) ? "no-media" : "inactive";
+      this.disposeRoom(room.roomId, `expired:${reason}`);
+      expired.push({ roomId: room.roomId, reason });
+    }
+    return expired;
+  }
+
+  /** 大厅展示内部房间标识、房间名、房主昵称、在线人数、加入策略与到期信息。 */
+  listRooms(
+    viewer?: string,
+    onlineCountOf: (roomId: string) => number = () => 0,
+  ): {
+    roomId: string;
+    roomName: string;
+    hostName: string;
+    createdAt: number;
+    lastActiveAt: number;
+    memberCount: number;
+    mediaCount: number;
+    hasInvite: boolean;
+    owned: boolean;
+    deletable: boolean;
+    roomTtlMs: number;
+    expiresAt: number;
+    expiryReason: RoomExpiryReason;
+    expiryActive: boolean;
+  }[] {
+    return [...this.rooms.values()].map((r) => {
+      const memberCount = onlineCountOf(r.roomId);
+      const expiry = this.computeExpiry(r, memberCount);
+      return {
+        roomId: r.roomId,
+        roomName: r.roomName,
+        hostName: r.hostName,
+        createdAt: r.createdAt,
+        lastActiveAt: r.lastActiveAt,
+        memberCount,
+        mediaCount: r.media.size,
+        hasInvite: r.inviteCode !== null,
+        owned: viewer === r.hostUser,
+        deletable: viewer !== undefined && (viewer === r.hostUser || this.isAdmin?.(viewer) === true),
+        roomTtlMs: expiry.ttlMs,
+        expiresAt: expiry.expiresAt,
+        expiryReason: expiry.expiryReason,
+        expiryActive: expiry.active,
+      };
+    });
   }
 
   isBilibiliMedia(roomId: string, mediaId: string): boolean {
@@ -698,8 +831,8 @@ export class RoomRegistry {
     }
   }
 
-  /** 房间回收（同步房间销毁/删除时联动）。 */
-  disposeRoom(roomId: string): void {
+  /** 房间回收（同步房间销毁/删除/过期清理时联动）。 */
+  disposeRoom(roomId: string, detail?: string): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
     for (const [k, v] of this.grantCache) {
@@ -707,7 +840,7 @@ export class RoomRegistry {
     }
     this.rooms.delete(roomId);
     this.deletePersistedRoom(roomId);
-    this.audit({ roomId, action: "room:dispose" });
+    this.audit({ roomId, action: "room:dispose", ...(detail ? { detail } : {}) });
   }
 }
 

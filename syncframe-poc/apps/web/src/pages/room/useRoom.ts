@@ -9,6 +9,7 @@ import { loadSession, clearSession, saveSession, loadInviteCode } from "@/sessio
 import type { RoomSession } from "@/session.ts";
 import { biliCredentialHeaders, saveBiliCredential } from "@/bili-credential.ts";
 import { loadUser } from "@/lib/user.ts";
+import type { RoomExpiryInfo } from "@/lib/room-expiry";
 import { AccountExpiredError, joinRoom, restoreRoomSession, verifyAccount } from "@/lib/room-membership";
 import {
   createEngine,
@@ -67,6 +68,7 @@ export interface RoomUiState {
   viewerTime: string;
   mediaItems: MediaListItem[];
   currentMediaId: string;
+  roomExpiry: RoomExpiryInfo | null;
   providers: PublicProvider[];
   addMsg: { text: string; ok: boolean };
 }
@@ -176,7 +178,10 @@ export function useRoom(): Bootstrap {
           return;
         }
       }
-      if (!cancelled) setSession(sess);
+      if (!cancelled) {
+        setSession(sess);
+        setRoomExpiry(sess.roomExpiry ?? null);
+      }
     })();
     return () => {
       cancelled = true;
@@ -193,6 +198,7 @@ export function useRoom(): Bootstrap {
   const [members, setMembers] = useState<RosterMember[]>([]);
   const [hostAway, setHostAway] = useState(false);
   const [mediaItems, setMediaItems] = useState<MediaListItem[]>([]);
+  const [roomExpiry, setRoomExpiry] = useState<RoomExpiryInfo | null>(null);
   const [providers, setProviders] = useState<PublicProvider[]>([]);
   const [inviteCode, setInviteCode] = useState<string | null>(null);
   const [addMsg, setAddMsg] = useState<{ text: string; ok: boolean }>({ text: "", ok: false });
@@ -227,8 +233,9 @@ export function useRoom(): Bootstrap {
         headers: { Authorization: `Bearer ${sess.memberToken}` },
       });
       if (!res.ok) return;
-      const body = (await res.json()) as { media?: MediaListItem[] };
+      const body = (await res.json()) as { media?: MediaListItem[]; roomExpiry?: RoomExpiryInfo | null };
       setMediaItems(body.media ?? []);
+      if (body.roomExpiry !== undefined) setRoomExpiry(body.roomExpiry);
     } catch {
       /* 清单刷新失败不阻塞主流程 */
     }
@@ -622,6 +629,7 @@ export function useRoom(): Bootstrap {
     viewerTime: stats ? fmtTimeShort(stats.clientTimeMs) : "00:00",
     mediaItems,
     currentMediaId: stats?.appliedMediaId ?? "",
+    roomExpiry,
     providers,
     addMsg,
   };

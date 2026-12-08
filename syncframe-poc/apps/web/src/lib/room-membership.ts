@@ -1,4 +1,5 @@
 import { clearUser, loadUser, saveUser, type LocalUser } from "@/lib/user";
+import type { RoomExpiryInfo } from "@/lib/room-expiry";
 import {
   clearSession,
   loadSession,
@@ -29,6 +30,7 @@ interface SessionResponse {
   username: string | null;
   expiresAt: number;
   inviteCode?: string | null;
+  roomExpiry?: RoomExpiryInfo | null;
 }
 
 function parseSession(data: SessionResponse, requestedRoomId: string): RoomSession {
@@ -50,6 +52,7 @@ function parseSession(data: SessionResponse, requestedRoomId: string): RoomSessi
     name: data.name,
     username: data.username ?? null,
     expiresAt: Number(data.expiresAt),
+    ...(data.roomExpiry !== undefined ? { roomExpiry: data.roomExpiry } : {}),
   };
 }
 

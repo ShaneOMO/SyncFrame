@@ -22,14 +22,14 @@
  *  - POST /api/admin/users         (Bearer admin)      创建账户
  *  - DELETE /api/admin/users/:name (Bearer admin)      删除账户
  *  - POST /api/admin/users/:name/password (Bearer admin) 重置密码
- *  - GET  /api/rooms                                   公开房间列表（大厅；带 userToken 时标记可删除的房间）
- *  - POST /api/rooms            (Bearer userToken) {name, inviteCode?, noInvite?} → 内部 GUID + 全实例唯一邀请码 + 成员会话
- *                                                    （游客 401；noInvite=true 创建公开房间）
+ *  - GET  /api/rooms                                   公开房间列表（大厅；含到期提示；带 userToken 时标记可删除的房间）
+ *  - POST /api/rooms            (Bearer userToken) {name, inviteCode?, noInvite?} → 确定性 GUID + 全实例唯一邀请码 + 成员会话
+ *                                                    （游客 401；noInvite=true 创建公开房间；过期/删除后同名同码可重建同房间）
  *  - POST /api/rooms/join        {inviteCode, name?} 仅凭邀请码定位并加入房间
  *  - POST /api/rooms/:id/join   {name?, inviteCode?}（邀请链接内部路由；仅房主免邀请码）
  *  - GET  /api/rooms/:id/session (Bearer memberToken) 恢复并核验服务端房间身份
  *  - POST /api/rooms/:id/rename {name}（Bearer memberToken，仅房主）修改房间名（纯展示）
- *  - DELETE /api/rooms/:id      (Bearer userToken)   删除房间（仅房主本人或管理员）；房间只有被删除才会消失
+ *  - DELETE /api/rooms/:id      (Bearer userToken)   删除房间（仅房主本人或管理员）；此外超过房间有效期无人或无影片也会自动清理
  *  - GET  /api/browse?provider=&path=&page=           列目录（仅房主本人账户 + X-User-Token）
  *  - GET  /api/search?provider=&keywords=&parent=&page= 搜索（同上）
  *  - POST /api/rooms/:id/media  注册媒体（仅房主）。三种形态：
@@ -56,7 +56,7 @@ import { stat } from "node:fs/promises";
 import path from "node:path";
 import { WebSocketServer } from "ws";
 import { RoomManager } from "./sync-rooms.ts";
-import { RoomRegistry, tokenFingerprint } from "./room-auth.ts";
+import { DEFAULT_ROOM_TTL_MS, RoomRegistry, tokenFingerprint } from "./room-auth.ts";
 import type { MemberRecord } from "./room-auth.ts";
 import { Store } from "./store.ts";
 import { UserAccounts } from "./user-accounts.ts";
@@ -66,6 +66,20 @@ import { prepareBiliCredential } from "./bilibili-refresh.ts";
 import { createMediaProviders, ProviderError } from "./providers/index.ts";
 
 const PORT = Number(process.env.SERVER_PORT ?? 8787);
+
+const envRoomTtlMs = Number(process.env.ROOM_TTL_MS);
+const envRoomTtlDays = Number(process.env.ROOM_TTL_DAYS);
+const ROOM_TTL_MS =
+  Number.isFinite(envRoomTtlMs) && envRoomTtlMs > 0
+    ? Math.floor(envRoomTtlMs)
+    : Number.isFinite(envRoomTtlDays) && envRoomTtlDays > 0
+      ? Math.round(envRoomTtlDays * 24 * 60 * 60 * 1000)
+      : DEFAULT_ROOM_TTL_MS;
+const envSweepMs = Number(process.env.ROOM_SWEEP_INTERVAL_MS);
+const ROOM_SWEEP_INTERVAL_MS =
+  Number.isFinite(envSweepMs) && envSweepMs >= 50
+    ? Math.floor(envSweepMs)
+    : Math.min(60_000, Math.max(50, Math.floor(ROOM_TTL_MS / 4)));
 
 // 构建信息：由镜像构建时的 build-arg 注入（见 deploy/server.Dockerfile），
 // 本地 `tsx` 直跑时回退为 dev。启动打印一行 + `/api/health` 暴露，便于确认线上版本。
@@ -94,9 +108,10 @@ if (process.env.ADMIN_USERNAME && process.env.ADMIN_PASSWORD) {
   console.warn("警告: 未配置 ADMIN_USERNAME / ADMIN_PASSWORD，将没有管理员账户（无法登录与管理用户）");
 }
 
-// P3：房间注册表（鉴权 + 媒体受控映射 + 授权缓存）。审计日志不含令牌/URL/路径。
+// P3：房间注册表（鉴权 + 媒体受控映射 + 授权缓存 + 有效期清理）。审计日志不含令牌/URL/路径。
 const registry = new RoomRegistry({
   store,
+  roomTtlMs: ROOM_TTL_MS,
   isAdmin: (username) => accounts.isAdmin(username),
   onAudit: (ev) => {
     const fp = ev.clientId ? ` member=${ev.clientId}` : "";
@@ -144,8 +159,9 @@ const roomManager = new RoomManager({
   injectLatencyMs: Number(process.env.SYNC_INJECT_LATENCY_MS ?? 0),
   injectJitterMs: Number(process.env.SYNC_INJECT_JITTER_MS ?? 0),
   onDebug: (line) => console.log(`[sync] ${line}`),
-  /** 同步房间销毁后回调（注册表房间另有更长保留期，见下方清扫）。 */
+  /** 同步房间销毁后回调（注册表房间另有更长有效期，见下方清扫）。 */
   onRoomDisposed: (_roomId) => {},
+  onRoomActivity: (roomId, persist) => registry.touchActivity(roomId, { persist }),
 });
 
 /**
@@ -436,6 +452,7 @@ async function handleSetProviders(req: IncomingMessage, res: ServerResponse, bod
 // ── 房间端点实现 ─────────────────────────────────────────────
 
 function memberSession(room: NonNullable<ReturnType<RoomRegistry["peek"]>>, member: MemberRecord): Record<string, unknown> {
+  const onlineCount = roomManager.peek(room.roomId)?.memberCount() ?? 0;
   return {
     roomId: room.roomId,
     roomName: room.roomName,
@@ -446,11 +463,13 @@ function memberSession(room: NonNullable<ReturnType<RoomRegistry["peek"]>>, memb
     name: member.name,
     username: member.username,
     expiresAt: member.expiresAt,
+    roomExpiry: registry.getRoomExpiry(room.roomId, onlineCount),
     ...(member.role === "host" ? { inviteCode: room.inviteCode } : {}),
   };
 }
 
 async function handleCreateRoom(req: IncomingMessage, res: ServerResponse, body: string): Promise<void> {
+  sweepExpiredRooms();
   const hostUser = accounts.authenticate(bearerToken(req));
   if (!hostUser) {
     sendJson(res, 401, { error: "创建房间需要先登录账户" });
@@ -474,6 +493,7 @@ async function handleCreateRoom(req: IncomingMessage, res: ServerResponse, body:
 }
 
 async function handleJoinRoom(req: IncomingMessage, res: ServerResponse, roomId: string | null, body: string): Promise<void> {
+  sweepExpiredRooms();
   const userToken = bearerToken(req);
   const username = userToken ? accounts.authenticate(userToken) : null;
   if (req.headers.authorization && !username) {
@@ -501,6 +521,7 @@ async function handleJoinRoom(req: IncomingMessage, res: ServerResponse, roomId:
 }
 
 function handleRoomSession(req: IncomingMessage, res: ServerResponse, roomId: string): void {
+  sweepExpiredRooms();
   const member = registry.authenticate(roomId, bearerToken(req));
   const room = registry.peek(roomId);
   if (!member || !room) {
@@ -543,9 +564,10 @@ async function handleRotateInvite(req: IncomingMessage, res: ServerResponse, roo
 
 /**
  * 删除房间（仅房主本人或管理员）：注册表房间与内存同步房间一并清除，
- * 在线成员全部被踢（WS 4003）并回到大厅。房间不再因闲置自动消失，只能由此接口删除。
+ * 在线成员全部被踢（WS 4003）并回到大厅。另外长期无人活动或无影片列表的房间也会在到期后自动清理。
  */
 async function handleDeleteRoom(req: IncomingMessage, res: ServerResponse, roomId: string): Promise<void> {
+  sweepExpiredRooms();
   const username = accounts.authenticate(bearerToken(req));
   if (!username) {
     sendJson(res, 401, { error: "删除房间需要先登录" });
@@ -671,7 +693,8 @@ async function handleListMedia(req: IncomingMessage, res: ServerResponse, roomId
     sendJson(res, 404, { error: "房间不存在" });
     return;
   }
-  sendJson(res, 200, { media: list });
+  const onlineCount = roomManager.peek(roomId)?.memberCount() ?? 0;
+  sendJson(res, 200, { media: list, roomExpiry: registry.getRoomExpiry(roomId, onlineCount) });
 }
 
 async function handleDeleteMedia(req: IncomingMessage, res: ServerResponse, roomId: string, mediaId: string): Promise<void> {
@@ -1060,6 +1083,23 @@ const streamTicketSweep = setInterval(() => {
 }, 60_000);
 streamTicketSweep.unref();
 
+/** 定期/按需清扫过期房间：无人活动超过 TTL，或影片列表为空超过 TTL（任一满足即清理）。 */
+function sweepExpiredRooms(): void {
+  const expired = registry.sweepExpiredRooms((roomId) => roomManager.peek(roomId)?.memberCount() ?? 0);
+  if (expired.length === 0) return;
+  for (const { roomId, reason } of expired) {
+    const closeReason = reason === "no-media" ? "房间长期没有影片列表，已自动清理" : "房间长期无人活动，已自动清理";
+    roomManager.destroyRoom(roomId, closeReason);
+    for (const [ticketId, t] of streamTickets) {
+      if (t.roomId === roomId) streamTickets.delete(ticketId);
+    }
+  }
+}
+
+sweepExpiredRooms();
+const roomExpirySweep = setInterval(sweepExpiredRooms, ROOM_SWEEP_INTERVAL_MS);
+roomExpirySweep.unref();
+
 // ── 静态资源托管（单容器部署：后端直接出前端构建产物；反向代理由用户自行设置）──
 // 仅当 WEB_DIST 指向 Vite 构建产物目录时启用；本地开发仍走 Vite（HMR + 代理）。
 const WEB_DIST = (process.env.WEB_DIST ?? "").replace(/\/+$/, "");
@@ -1153,6 +1193,7 @@ const server = createServer(async (req, res) => {
         builtAt: BUILD.builtAt || null,
         rooms: roomManager.roomCount(),
         registryRooms: registry.roomCount(),
+        roomTtlMs: ROOM_TTL_MS,
         hasAdmin: process.env.ADMIN_USERNAME ? accounts.isAdmin(process.env.ADMIN_USERNAME.trim()) : false,
         injectLatencyMs: Number(process.env.SYNC_INJECT_LATENCY_MS ?? 0),
         injectJitterMs: Number(process.env.SYNC_INJECT_JITTER_MS ?? 0),
@@ -1160,16 +1201,12 @@ const server = createServer(async (req, res) => {
     } else if (pathname === "/api/rooms" && method === "POST") {
       await handleCreateRoom(req, res, await readBody(req));
     } else if (pathname === "/api/rooms" && method === "GET") {
-      // 大厅摘要：内部 GUID、房主昵称、人数、视频数、邀请码策略及当前用户权限。
+      sweepExpiredRooms();
+      // 大厅摘要：内部 GUID、房主昵称、人数、视频数、邀请码策略、到期信息及当前用户权限。
       // 可选 Bearer userToken：登录后标记自己创建的房间，大厅据此展示「删除」按钮。
       const viewer = accounts.authenticate(bearerToken(req));
-      // 在线人数以内存同步房间为准：注册表成员记录保留 12h（令牌有效期内可重连），
-      // 直接数它会把你已退出房间的人也算成"在线"。
-      const rooms = registry.listRooms(viewer ?? undefined).map((r) => ({
-        ...r,
-        memberCount: roomManager.peek(r.roomId)?.memberCount() ?? 0,
-      }));
-      sendJson(res, 200, { rooms });
+      const rooms = registry.listRooms(viewer ?? undefined, (id) => roomManager.peek(id)?.memberCount() ?? 0);
+      sendJson(res, 200, { rooms, roomTtlMs: registry.getRoomTtlMs() });
     } else if (pathname === "/api/auth/login" && method === "POST") {
       // M2：登录接口限流（10 次/分钟/IP），配合用户名级失败锁定防撞库。
       if (!rateLimit("login", clientIp(req))) {
@@ -1272,6 +1309,7 @@ server.on("upgrade", (req, socket, head) => {
     socket.destroy();
     return;
   }
+  sweepExpiredRooms();
   const roomId = (url.searchParams.get("room") || "").trim().slice(0, 64);
   // M3：从 Sec-WebSocket-Protocol 取 sf.token.<token>（URL 里不再出现 12h 令牌）。
   const protoHeader = String(req.headers["sec-websocket-protocol"] ?? "");
@@ -1298,9 +1336,9 @@ server.on("upgrade", (req, socket, head) => {
   });
 });
 
-// 房间生命周期：注册表房间不再因闲置自动消失——只有房主/管理员显式删除
-// （DELETE /api/rooms/:id）才会清除；全员离开后内存同步房间照常回收，下次加入自动重建。
-// 成员令牌 12h 过期、邀请码随 syncframe.db 持久化，重启/刷新均可凭原凭据恢复。
+// 房间生命周期：默认 7 天（ROOM_TTL_DAYS / ROOM_TTL_MS 可配）无人活动或无影片列表则自动清理，
+// 也可由房主/管理员通过 DELETE /api/rooms/:id 显式删除；过期或删除后，以相同房间名和邀请码可重建同一 roomId 的新房间。
+// 成员令牌 12h 过期、房间信息随 syncframe.db 持久化，重启/刷新均可凭原凭据恢复。
 
 let shuttingDown = false;
 function shutdown(signal: string): void {

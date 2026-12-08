@@ -191,6 +191,7 @@ curl http://localhost:7300/api/health
 | `ADMIN_PASSWORD` | 初始管理员密码（必填，设置后才可登录管理账户） | 无 |
 | `SERVER_PORT` | 后端 HTTP / WebSocket 监听端口 | `8787` |
 | `DATA_DIR` | SQLite 数据目录，保存 `syncframe.db` | `./data` |
+| `ROOM_TTL_DAYS` | 房间有效期（天）。连续无人活动或无影片列表超过该天数会自动清理；清理后使用相同房间名和邀请码可重新生成同一房间和邀请链接 | `7` |
 | `TRUST_PROXY` | 设为 `1` 时信任反向代理 `X-Forwarded-For` 用于限流与流并发统计 | 关闭（未开启） |
 | `WEB_DIST` | 可选，指向 Vite 构建目录 `apps/web/dist` 以单端口提供前端（Docker 镜像自动配置） | 空 |
 

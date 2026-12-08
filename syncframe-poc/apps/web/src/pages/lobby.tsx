@@ -21,6 +21,7 @@ import { Label } from "@/components/ui/label";
 import { Checkbox } from "@/components/ui/checkbox";
 import { postJson } from "@/lib/api";
 import { clearUser, loadUser, saveUser, userHeaders, type LocalUser } from "@/lib/user";
+import { formatDurationZh, formatRoomExpiry, type RoomExpiryReason } from "@/lib/room-expiry";
 import { AccountExpiredError, joinRoom as joinRoomMembership, storeJoinResponse, verifyAccount } from "@/lib/room-membership";
 import { loadInviteCode, saveInviteCode } from "@/session";
 
@@ -29,11 +30,16 @@ interface RoomSummary {
   roomName: string;
   hostName: string;
   createdAt: number;
+  lastActiveAt?: number;
   memberCount: number;
   mediaCount: number;
   hasInvite: boolean;
   owned: boolean;
   deletable: boolean;
+  roomTtlMs?: number;
+  expiresAt?: number;
+  expiryReason?: RoomExpiryReason;
+  expiryActive?: boolean;
 }
 
 const params = new URLSearchParams(location.search);
@@ -106,6 +112,7 @@ function LobbyPage() {
 
   // ── 房间列表 ──────────────────────────────────────────
   const [rooms, setRooms] = useState<RoomSummary[] | null>(null);
+  const [roomTtlMs, setRoomTtlMs] = useState(7 * 24 * 60 * 60 * 1000);
   const [roomsError, setRoomsError] = useState(false);
   const userRef = useRef(user);
   userRef.current = user;
@@ -113,8 +120,9 @@ function LobbyPage() {
   const refreshRoomList = useCallback(async () => {
     try {
       const res = await fetch("/api/rooms", { headers: userHeaders(userRef.current) });
-      const body = (await res.json().catch(() => ({}))) as { rooms?: RoomSummary[] };
+      const body = (await res.json().catch(() => ({}))) as { rooms?: RoomSummary[]; roomTtlMs?: number };
       setRooms(body.rooms ?? []);
+      if (typeof body.roomTtlMs === "number" && body.roomTtlMs > 0) setRoomTtlMs(body.roomTtlMs);
       setRoomsError(false);
     } catch {
       setRooms([]);
@@ -187,7 +195,7 @@ function LobbyPage() {
     try {
       const data = await postJson(
         "/api/rooms",
-        { name, inviteCode: createInvite.trim(), noInvite: !createHasInvite },
+        { name, inviteCode: createHasInvite ? createInvite.trim() : "", noInvite: !createHasInvite },
         user.token,
       );
       const newRoomId = String(data.roomId);
@@ -255,6 +263,7 @@ function LobbyPage() {
   };
 
   const submitJoin = () => void doJoin(joinRoomId, joinCode, joinName);
+  const ttlLabel = formatDurationZh(roomTtlMs);
 
   useEffect(() => {
     if (!authReady) return;
@@ -359,7 +368,9 @@ function LobbyPage() {
                 {rooms !== null && rooms.length > 0 ? `${rooms.length} 个房间` : ""}
               </span>
             </CardTitle>
-            <CardDescription>公开房间可直接进入；设有邀请码的房间需要输入邀请码。房主进入自己的房间无需填写。</CardDescription>
+            <CardDescription>
+              公开房间可直接进入；设有邀请码的房间需要输入邀请码。房主进入自己的房间无需填写。房间连续 {ttlLabel} 无人活动或无影片列表时会自动清理，清理后用相同房间名和邀请码可重建同房间。
+            </CardDescription>
           </CardHeader>
           <CardContent>
             <div className="overflow-hidden rounded-lg border">
@@ -369,35 +380,60 @@ function LobbyPage() {
                 <div className="py-5 text-center text-sm text-muted-foreground">房间列表加载失败，请稍后重试</div>
               ) : rooms.length === 0 ? (
                 <div className="py-5 text-center text-sm text-muted-foreground">
-                  还没有房间，来开第一个吧。房间只会在被删除后消失。
+                  还没有房间，来开第一个吧。房间连续 {ttlLabel} 无人活动或无影片列表会自动清理；清理后用相同房间名和邀请码可重建。
                 </div>
               ) : (
-                rooms.map((r) => (
-                  <div
-                    key={r.roomId}
-                    className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3.5 transition-colors last:border-b-0 hover:bg-muted/50"
-                  >
-                    <span className="min-w-0 flex-1 truncate text-sm font-medium">
-                      {r.roomName}
-                      <span className="ml-1 font-normal text-muted-foreground">· {r.hostName}</span>
-                    </span>
-                    <span className="whitespace-nowrap text-xs text-muted-foreground">
-                      {r.memberCount} 人在线 · {r.mediaCount} 个视频
-                    </span>
-                    <div className="flex items-center gap-2">
-                      <Button size="sm" onClick={() => openJoin(r)}>
-                        <Play className="size-3.5" />
-                        立即加入
-                      </Button>
-                      {r.deletable && (
-                        <Button size="sm" variant="destructive" onClick={() => setDeleteTarget(r)}>
-                          <Trash2 className="size-3.5" />
-                          删除
+                rooms.map((r) => {
+                  const expiry =
+                    r.expiresAt !== undefined
+                      ? formatRoomExpiry({
+                          ttlMs: r.roomTtlMs ?? roomTtlMs,
+                          expiresAt: r.expiresAt,
+                          expiryReason: r.expiryReason ?? "inactive",
+                          active: Boolean(r.expiryActive),
+                        })
+                      : null;
+                  return (
+                    <div
+                      key={r.roomId}
+                      className="flex flex-wrap items-center gap-x-4 gap-y-2 border-b px-4 py-3.5 transition-colors last:border-b-0 hover:bg-muted/50"
+                    >
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">
+                        {r.roomName}
+                        <span className="ml-1 font-normal text-muted-foreground">· {r.hostName}</span>
+                      </span>
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
+                        <span className="whitespace-nowrap">
+                          {r.memberCount} 人在线 · {r.mediaCount} 个视频
+                        </span>
+                        {expiry && (
+                          <Badge
+                            variant="outline"
+                            className={
+                              "rounded-full text-[11px] font-normal " +
+                              (expiry.warn ? "border-amber-500/40 text-amber-600 dark:text-amber-400" : "text-muted-foreground")
+                            }
+                            title={expiry.detail}
+                          >
+                            {expiry.label}
+                          </Badge>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Button size="sm" onClick={() => openJoin(r)}>
+                          <Play className="size-3.5" />
+                          立即加入
                         </Button>
-                      )}
+                        {r.deletable && (
+                          <Button size="sm" variant="destructive" onClick={() => setDeleteTarget(r)}>
+                            <Trash2 className="size-3.5" />
+                            删除
+                          </Button>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
             <Button variant="outline" size="sm" className="mt-3" onClick={() => void refreshRoomList()}>
@@ -476,7 +512,9 @@ function LobbyPage() {
                 需登录
               </Badge>
             </DialogTitle>
-            <DialogDescription>当房主：添加直链、B 站或 OpenList 影片，播放节奏由你掌控。</DialogDescription>
+            <DialogDescription>
+              当房主：添加直链、B 站或 OpenList 影片，播放节奏由你掌控。房间连续 {ttlLabel} 无人活动或无影片列表会自动清理；使用相同的房间名和邀请码可重新生成同一个房间和邀请链接。
+            </DialogDescription>
           </DialogHeader>
           <div className="space-y-4">
             <div className="space-y-2">
@@ -581,7 +619,9 @@ function LobbyPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>删除房间「{deleteTarget?.roomName}」？</AlertDialogTitle>
-            <AlertDialogDescription>删除后无法恢复，房间内所有成员都会被请出。</AlertDialogDescription>
+            <AlertDialogDescription>
+              删除后当前播放列表和成员会话会清除，房间内所有成员都会被请出。之后仍可使用相同的房间名和邀请码重新创建该房间。
+            </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel disabled={deleteBusy}>取消</AlertDialogCancel>

@@ -30,6 +30,7 @@ services:
       SERVER_PORT: "8787"
       ADMIN_USERNAME: ${ADMIN_USERNAME:-}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      ROOM_TTL_DAYS: ${ROOM_TTL_DAYS:-7}
     volumes:
       # 账户（含 OpenList 凭据）与房间持久化为单个 SQLite 文件（syncframe-poc/data/syncframe.db）；
       # 含敏感凭据，勿挂载到公共目录。

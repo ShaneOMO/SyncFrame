@@ -48,6 +48,8 @@ export interface RoomManagerOptions {
   onDebug?: (line: string) => void;
   /** 房间回收回调（P3：联动清理注册表里的成员/媒体记录）。 */
   onRoomDisposed?: (roomId: string) => void;
+  /** 房间活动回调（P3：刷新注册表 lastActiveAt，按需落盘）。 */
+  onRoomActivity?: (roomId: string, persist: boolean) => void;
 }
 
 export class RoomManager {
@@ -57,6 +59,7 @@ export class RoomManager {
   private readonly now: () => number;
   private readonly onDebug: (line: string) => void;
   private readonly onRoomDisposed: (roomId: string) => void;
+  private readonly onRoomActivity: (roomId: string, persist: boolean) => void;
   /** 房间外可读的统计（测试断言用）：被拒绝的命令数。 */
   rejectedCommands = 0;
 
@@ -66,6 +69,7 @@ export class RoomManager {
     this.now = opts.now ?? Date.now;
     this.onDebug = opts.onDebug ?? (() => {});
     this.onRoomDisposed = opts.onRoomDisposed ?? (() => {});
+    this.onRoomActivity = opts.onRoomActivity ?? (() => {});
   }
 
   /** 单调权威时钟：只进不退（系统时钟回拨/同毫秒多次调用防护）。 */
@@ -128,17 +132,21 @@ export class RoomManager {
     this.onDebug(line);
   }
 
+  notifyActivity(roomId: string, persist: boolean): void {
+    this.onRoomActivity(roomId, persist);
+  }
+
   /** 房间空了之后回收。 */
   disposeRoom(roomId: string): void {
     this.rooms.delete(roomId);
     this.onRoomDisposed(roomId);
   }
 
-  /** 房间被房主/管理员删除：踢出全部成员并销毁内存房间（注册表房间由调用方一并清除）。 */
-  destroyRoom(roomId: string): void {
+  /** 房间被房主/管理员删除或到期清理：踢出全部成员并销毁内存房间（注册表房间由调用方一并清除）。 */
+  destroyRoom(roomId: string, reason = "房间已被删除"): void {
     const room = this.rooms.get(roomId);
     if (!room) return;
-    room.forceDestroy();
+    room.forceDestroy(reason);
     this.disposeRoom(roomId);
   }
 }
@@ -201,6 +209,7 @@ export class Room {
     }
     this.emptySince = null;
     this.ensureTimer();
+    this.mgr.notifyActivity(this.id, true);
 
     ws.on("message", (raw) => this.onMessage(member, raw.toString()));
     // M4：close/error 回调带上 socket 实例——同一 clientId 重连时，旧 socket 的迟到
@@ -229,6 +238,7 @@ export class Room {
       this.mgr.deliver(member.ws, { t: "error", code: "BAD_MESSAGE", message: parsed.reason });
       return;
     }
+    this.mgr.notifyActivity(this.id, false);
     const msg = parsed.msg;
     switch (msg.t) {
       case "ping":
@@ -366,6 +376,7 @@ export class Room {
     // M4：迟到事件防护——该成员已被同一 clientId 的新连接替换时忽略。
     if (ws && member.ws !== ws) return;
     this.members.delete(memberId);
+    this.mgr.notifyActivity(this.id, this.members.size === 0);
     this.mgr.debug(`room=${this.id} member=${memberId}(${member.name}) 离开 role=${member.role}`);
 
     if (this.hostId === memberId) {
@@ -414,13 +425,13 @@ export class Room {
     this.timer = setInterval(() => this.sweep(), SWEEP_EVERY_MS);
   }
 
-  /** 强制销毁（房间被删除）：踢出全部成员、停掉清扫定时器、丢弃权威状态。 */
-  forceDestroy(): void {
+  /** 强制销毁（房间被删除或过期清理）：踢出全部成员、停掉清扫定时器、丢弃权威状态。 */
+  forceDestroy(reason = "房间已被删除"): void {
     if (this.destroyed) return;
     this.destroyed = true;
     for (const m of this.members.values()) {
       try {
-        m.ws.close(4003, "房间已被删除");
+        m.ws.close(4003, reason);
       } catch {
         /* already gone */
       }
