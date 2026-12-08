@@ -177,6 +177,10 @@ function extOf(name: string): string {
   return i < 0 ? "" : name.slice(i).toLowerCase();
 }
 
+function roomNameKey(name: string): string {
+  return name.normalize("NFKC").toLowerCase();
+}
+
 export class RoomRegistry {
   private readonly rooms = new Map<string, RoomRecord>();
   private readonly now: () => number;
@@ -296,6 +300,11 @@ export class RoomRegistry {
     return [...this.rooms.values()].find((room) => room.inviteCode === code)?.roomId ?? null;
   }
 
+  private roomNameTaken(name: string, exceptRoomId?: string): boolean {
+    const key = roomNameKey(name);
+    return [...this.rooms.values()].some((room) => room.roomId !== exceptRoomId && roomNameKey(room.roomName) === key);
+  }
+
   createRoom(hostUser: string, opts: { inviteCode?: string; noInvite?: boolean; roomName?: string } = {}): {
     room: RoomRecord;
     member: MemberRecord;
@@ -303,6 +312,7 @@ export class RoomRegistry {
     const username = hostUser.trim();
     const roomName = (opts.roomName ?? "").trim().slice(0, 24);
     if (!username || !roomName) throw new Error("房间名不能为空");
+    if (this.roomNameTaken(roomName)) throw new Error(`房间名 ${roomName} 已被占用`);
     let roomId = randomUUID();
     while (this.rooms.has(roomId)) roomId = randomUUID();
     let inviteCode: string | null;
@@ -400,7 +410,7 @@ export class RoomRegistry {
     roomId: string,
     member: MemberRecord,
     roomName: string,
-  ): { ok: true } | { ok: false; reason: "not-host" | "no-room" | "bad-name" } {
+  ): { ok: true } | { ok: false; reason: "not-host" | "no-room" | "bad-name" | "name-taken" } {
     const room = this.rooms.get(roomId);
     if (!room) return { ok: false, reason: "no-room" };
     if (member.role !== "host" || member.clientId !== room.hostClientId) {
@@ -408,6 +418,7 @@ export class RoomRegistry {
     }
     const name = roomName.trim().slice(0, 24);
     if (!name) return { ok: false, reason: "bad-name" };
+    if (this.roomNameTaken(name, roomId)) return { ok: false, reason: "name-taken" };
     room.roomName = name;
     room.lastActiveAt = this.now();
     this.persistRoom(room);

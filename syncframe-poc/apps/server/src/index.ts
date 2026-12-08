@@ -520,6 +520,7 @@ async function handleRenameRoom(req: IncomingMessage, res: ServerResponse, roomI
   if (!result.ok) {
     if (result.reason === "no-room") sendJson(res, 404, { error: "房间不存在" });
     else if (result.reason === "bad-name") sendJson(res, 400, { error: "房间名不能为空" });
+    else if (result.reason === "name-taken") sendJson(res, 409, { error: "房间名已被占用", code: "ROOM_NAME_TAKEN" });
     else sendJson(res, 403, { error: "只有房主可以修改房间名" });
     return;
   }

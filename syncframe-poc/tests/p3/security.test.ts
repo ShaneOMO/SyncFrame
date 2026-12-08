@@ -198,6 +198,22 @@ test("邀请码在当前实例唯一", async () => {
   assert.equal(duplicate.status, 409);
 });
 
+test("房间名在当前实例唯一且不区分大小写", async () => {
+  const original = await postJson(BASE, "/api/rooms", { name: "EmoRoom" }, hostUserToken);
+  assert.equal(original.status, 200);
+  const duplicate = await postJson(BASE, "/api/rooms", { name: "emoroom" }, hostUserToken);
+  assert.equal(duplicate.status, 409);
+  assert.match(String(duplicate.data.error), /房间名.*已被占用/);
+});
+
+test("重命名房间时也不能占用其他房间名", async () => {
+  const other = await postJson(BASE, "/api/rooms", { name: "已占用房间名" }, hostUserToken);
+  assert.equal(other.status, 200);
+  const renamed = await postJson(BASE, `/api/rooms/${created.roomId}/rename`, { name: "已占用房间名" }, hostToken);
+  assert.equal(renamed.status, 409);
+  assert.equal(renamed.data.code, "ROOM_NAME_TAKEN");
+});
+
 test("加入房间：邀请码错误与房间不存在返回明确错误", async () => {
   const bad = await joinRoom(BASE, created.roomId, "小明", "XXXXXX");
   assert.equal(bad.status, 403);
